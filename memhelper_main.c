@@ -1757,6 +1757,142 @@ static int mh_probe_delivery(void)
 	return fd;
 }
 
+/*
+ * ========================================================================
+ *  热投递（N1）：让**新起的 mhctl 进程**也能拿到已加载模块的 fd
+ * ========================================================================
+ *
+ * 为什么需要：一次性进程退出后 anon fd 随进程消失，此后没有任何用户态进
+ * 程能 ioctl 模块 —— 于是「改配置」只能重启设备。而摘链 + 移 sysfs 又必
+ * 须保留（实测：不摘链 /proc/kallsyms 露 456 行；移了 sysfs 再 rmmod 会在
+ * kernfs_remove_by_name_ns 崩机）。所以第三条路：**内核主动把 fd 投进
+ * 新进程**。
+ *
+ * 做法：
+ *   - init 时预建一个 anon file，全程持 1 个引用（可以睡，安全）；
+ *   - kprobe 挂在 __arm64_sys_openat 的**函数本体**（不是 .cfi_jt）；
+ *   - 只有 current->comm == "mhctl" 时才动手，且同一 pid 只投一次；
+ *   - handler 里只做 get_unused_fd_flags + get_file + fd_install —— 全是
+ *     原子操作，不在 kprobe（禁抢占）上下文里睡眠。
+ *
+ * mhctl 侧不用改：它本来就是用 /proc/self/fd/N readlink 找 anon tag。
+ */
+static struct file *g_hot_file;
+static atomic_t g_hot_guard = ATOMIC_INIT(0);
+static pid_t g_hot_pid;
+static unsigned long g_hot_hits;
+static bool g_hot_armed;
+static struct kprobe g_hot_kp;
+static bool g_hot_kp_ok;
+
+static int mh_hot_prepare(void)
+{
+	struct mh_priv *priv;
+	struct file *file;
+
+	if (g_hot_file)
+		return 0;
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+	priv->magic = MH_MAGIC;
+	priv->probe_fd = -1;
+
+	file = anon_inode_getfile(MH_ANON_TAG, &mh_fops, priv, O_RDWR);
+	if (IS_ERR(file)) {
+		int err = PTR_ERR(file);
+
+		kfree(priv);
+		return err;
+	}
+	g_hot_file = file;               /* 长期持有这一个引用，永不 fput */
+	pr_info("%s: hot file prepared (%px)\n", TAG, file);
+	return 0;
+}
+
+static int mh_hot_kp_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	struct file *f = g_hot_file;
+	int fd;
+
+	if (!f)
+		return 0;
+	/* 先做最便宜的过滤：绝大多数进程 comm 首字母都不是 'm' */
+	if (!current->comm[0] || current->comm[0] != 'm')
+		return 0;
+	/* 不用 strncmp：它可能落到未导出符号上，手写前缀比较最保险 */
+	{
+		const char *want = "mhctl";
+		int i;
+
+		for (i = 0; i < 5; i++)
+			if (current->comm[i] != want[i])
+				return 0;
+	}
+	if (!atomic_try_cmpxchg(&g_hot_guard, 0, 1))
+		return 0;
+	if (g_hot_pid == current->pid) {          /* 同一进程只投一次 */
+		atomic_set(&g_hot_guard, 0);
+		return 0;
+	}
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		atomic_set(&g_hot_guard, 0);
+		return 0;
+	}
+	get_file(f);
+	fd_install(fd, f);
+	g_hot_pid = current->pid;
+	g_hot_hits++;
+	pr_info("%s: hot inject fd=%d into %s[%d] (hits=%lu)\n",
+		TAG, fd, current->comm, current->pid, g_hot_hits);
+	atomic_set(&g_hot_guard, 0);
+	return 0;
+}
+
+static int mh_hot_arm(void)
+{
+	int ret;
+
+	if (g_hot_armed && g_hot_kp_ok)
+		return 0;
+	g_hot_kp = (struct kprobe){ .symbol_name = "__arm64_sys_openat" };
+	g_hot_kp.pre_handler = mh_hot_kp_pre;
+	ret = register_kprobe(&g_hot_kp);
+	if (ret) {
+		pr_err("%s: hot kprobe on __arm64_sys_openat -> %d\n", TAG, ret);
+		g_hot_kp_ok = false;
+		return ret;
+	}
+	g_hot_kp_ok = true;
+	g_hot_armed = true;
+	pr_info("%s: hot inject armed on %s\n", TAG, g_hot_kp.symbol_name);
+	return 0;
+}
+
+static void mh_hot_disarm(void)
+{
+	if (g_hot_kp_ok) {
+		unregister_kprobe(&g_hot_kp);
+		g_hot_kp_ok = false;
+	}
+	g_hot_armed = false;
+}
+
+static void mh_hot_release(void)
+{
+	mh_hot_disarm();
+	if (g_hot_file) {
+		fput(g_hot_file);
+		g_hot_file = NULL;
+	}
+}
+
+u64 mh_hot_stat(void)
+{
+	return ((u64)g_hot_hits << 32) | (u64)(g_hot_pid & 0xffffffff);
+}
+
 static int __init mh_init(void)
 {
 	int fd;
@@ -1771,6 +1907,12 @@ static int __init mh_init(void)
 	if (mh_anchor)
 		mh_anchor();
 
+	/* N1 热投递：预建 anon file + 挂 __arm64_sys_openat，失败不阻开机 */
+	if (mh_hot_prepare())
+		pr_warn("%s: hot file prepare failed\n", TAG);
+	else if (mh_hot_arm())
+		pr_warn("%s: hot inject kprobe not armed\n", TAG);
+
 	fd = mh_probe_delivery();
 	if (fd < 0)
 		pr_warn("%s: delivery probe failed (%d)\n", TAG, fd);
@@ -1783,6 +1925,7 @@ static void __exit mh_exit(void)
 {
 	/* 规则表自动施加引擎：先停定时器并释放 blob，再拆钩子 */
 	mh_auto_exit();
+	mh_hot_release();
 	/* 必须先拆所有 kprobe/kretprobe，再回链，否则卸载时钩子会指向已释放代码 */
 	mh_mod_remove();
 	mh_ksym_remove();
