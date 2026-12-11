@@ -229,6 +229,24 @@ int mh_hook_pc_hits(mh_u64 target, unsigned len, mh_u64 pc)
     return (pc < target + (mh_u64)len) ? 1 : 0;
 }
 
+/* PC 停点检查的状态机（内核侧每轮采样调一次）：MH_HOOK_PC_RETRY_MAX 在这里被真正使用。
+ * 计数口径：命中一次就 +1，累计到 MH_HOOK_PC_RETRY_MAX 次仍未错开 → BUSY。
+ * 一旦错开（pc 不在区间）就把计数清零，下次重新开始。
+ */
+int mh_hook_pc_gate(unsigned *tries, mh_u64 target, unsigned len, mh_u64 pc)
+{
+    if (!tries || !len)
+        return MH_HOOK_GATE_EINVAL;
+    if (!mh_hook_pc_hits(target, len, pc)) {
+        *tries = 0;
+        return MH_HOOK_GATE_OK;
+    }
+    if (*tries >= MH_HOOK_PC_RETRY_MAX)
+        return MH_HOOK_GATE_BUSY;
+    (*tries)++;
+    return MH_HOOK_GATE_RETRY;
+}
+
 /* ------------------------------------------------------------------ *
  * D4 主路径：在目标自身 r-xp 段里找「从不执行」的对齐填充
  * ------------------------------------------------------------------ */

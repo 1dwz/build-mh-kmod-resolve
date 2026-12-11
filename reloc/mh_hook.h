@@ -61,6 +61,25 @@
  */
 #define MH_HOOK_PC_RETRY_MAX 8
 
+/* 上面那个上限不是摆设：它就在这条状态机里用（内核侧每轮采样调一次）。
+ * 用法：写入口前循环 { gate = mh_hook_pc_gate(&tries, target, entry_len, pc_of_task);
+ *                        if (gate == RETRY) { 睡一会（50µs 起倍增）; continue; } }
+ * 命中 ≥ MH_HOOK_PC_RETRY_MAX 次 → BUSY，调用方应当放弃本次写入，不要无限重试。
+ */
+#define MH_HOOK_GATE_OK      0   /* 可以写：pc 不在补丁区间 */
+#define MH_HOOK_GATE_RETRY   1   /* 命中：等一会再采样 */
+#define MH_HOOK_GATE_BUSY    2   /* 重试用尽：放弃本次写入 */
+#define MH_HOOK_GATE_EINVAL (-1)  /* 参数错 */
+int mh_hook_pc_gate(unsigned *tries, mh_u64 target, unsigned len, mh_u64 pc);
+
+/* 形态 B 的一个真约束（本文件反复验证过）：veneer 的 16 字节写非原子，而且它**吃掉 16 字节**，
+ * 所以调用方必须保证 target 开头这 16 字节都是**同一个函数**的完整指令（不含 ret 之后隔开的下一个函数）。
+ * 短函数（如单条 mov + ret）只能用形态 A。头 16 字节里出现 PC 相对指令时要保证 tramp 落点在
+ * 对应 imm 的范围内（B.cond/CBZ/LDR 字面量 ±1MB、TBZ ±32KB、ADR/ADRP ±1MB/±4GB）——
+ * 落地表现为 mh_reloc 的 ENOSPC / EUNSUP，本文件把它们映成 MH_HOOK_ERANGE / MH_HOOK_EUNSUP，
+ * 绝不静默跳过。
+ */
+
 /* ---- 尺寸常量 ---- */
 #define MH_HOOK_ENTRY_BYTES  16              /* 入口最多覆盖 16 字节（veneer 宽度） */
 #define MH_HOOK_TRAMP_BYTES  128             /* trampoline 上限：4 条重定位 + 16 字节跳回 */

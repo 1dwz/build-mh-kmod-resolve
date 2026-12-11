@@ -53,6 +53,10 @@ extern void __flush_icache_range(unsigned long start, unsigned long end);
  * 真正用的是自包含的 dc cvau / ic ialluis 内联序列。 */
 #include <linux/pid.h>		/* find_get_pid / pid_task / put_pid */
 
+/* 按名字定位并施加（ioctl 25/26/27）：本文件提供 mh_xmm / mh_flush_icache，
+ * memhelper_resolve.c 提供解析与施加。两边靠这个头对齐偏移与错误码。 */
+#include "memhelper_resolve.h"
+
 /* 云端会在仓库根生成 payload_blob.h（payload.bin 的 C 数组） */
 #if defined(__has_include)
 # if __has_include("payload_blob.h")
@@ -83,7 +87,7 @@ struct mh_priv {
 /* 前向声明：ioctl 分发在上面，实现放在下面 */
 static int mh_patch_set(unsigned long uptr);
 static int mh_patch_cmd(unsigned int nr, unsigned long arg);
-static int mh_flush_icache(int pid, unsigned long addr, unsigned int len);
+int mh_flush_icache(int pid, unsigned long addr, unsigned int len);  /* 供 resolve 用 */
 static int mh_arm(int pid);
 static void mh_disarm(void);
 static int mh_report_delivered(void);
@@ -314,6 +318,10 @@ static long mh_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	/* M1 零载体补丁：编号接在 mh_CMD_UNSTEALTH(20) 之后，不进 switch */
 	if (_IOC_NR(cmd) > mh_CMD_UNSTEALTH && _IOC_NR(cmd) <= 24)
 		return mh_patch_cmd(_IOC_NR(cmd), arg);
+
+	/* 按名字定位并施加（M5 语义层）：25 RESOLVE / 26 APPLY_BY_NAME / 27 RESTORE_BY_NAME */
+	if (_IOC_NR(cmd) >= MH_IOCTL_RESOLVE && _IOC_NR(cmd) <= MH_IOCTL_RESTORE_BY_NAME)
+		return mh_resolve_cmd(_IOC_NR(cmd), arg);
 
 	priv = file->private_data;
 
@@ -1221,7 +1229,7 @@ static void mh_flush_icache_kva(unsigned long kva, unsigned int len)
 	asm volatile("isb" ::: "memory");
 }
 
-static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
+int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 {
 	struct pid *p;
 	struct task_struct *t;
@@ -1307,12 +1315,11 @@ out:
  * 写只读私有映射（r-x 代码页、rodata）必须带 FOLL_FORCE|FOLL_WRITE：会 COW 成
  * 可写脏页。但**它不会帮你刷 icache**——改代码后必须另外调 mh_flush_icache()。
  */
-static int mh_xmm(int pid, unsigned long addr, void *buf, int len, int write)
+int mh_xmm(int pid, unsigned long addr, void *buf, int len, int write)
 {
 	struct pid *p;
 	struct task_struct *t;
 	int n;
-
 	p = find_get_pid(pid);
 	if (!p)
 		return -ESRCH;
