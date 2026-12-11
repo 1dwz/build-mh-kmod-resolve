@@ -292,6 +292,19 @@ static int mh_apply_one(int pid, u32 idx)
 	fld(rec, R_CLASS, 64, cls, sizeof(cls));
 	fld(rec, R_NAME, 64, mth, sizeof(mth));
 	fld(rec, R_SIG, 32, sig, sizeof(sig));
+	/* 规则表里存的是 `com/x/Y`（profile 的原样写法）；
+	 * 解析层认的是 JNI 描述符 `Lcom/x/Y;`。在这里补上 L 和 ;，别指望解析层猜。 */
+	if (cls[0] && cls[0] != 'L') {
+		char d[72];
+		int cl = strlen(cls);
+		if (cl + 3 <= (int)sizeof(cls)) {
+			d[0] = 'L';
+			memcpy(d + 1, cls, cl);
+			d[cl + 1] = ';';
+			d[cl + 2] = '\0';
+			memcpy(cls, d, cl + 3);
+		}
+	}
 
 	rc = mh_art_resolve(pid, cls, mth, sig, &res);
 	if (rc) {
