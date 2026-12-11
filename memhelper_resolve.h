@@ -80,4 +80,13 @@ int mh_flush_icache(int pid, unsigned long addr, unsigned int len);
 /* ioctl 25/26/27 的分发；返回 0 或负的 MH_E_* */
 int mh_resolve_cmd(unsigned int nr, unsigned long arg);
 
+/*
+ * 给 memhelper_auto.c（T3 规则表引擎）用的最小入口：只解析不施加。
+ * out 指向 3×u64 = {klass, am, entry}（与 memhelper_auto.h 里的 struct mh_art_res 布局相同）。
+ * 故意用 void* 而不是 struct mh_art_res*：那个结构在 memhelper_auto.h 里也定义了，
+ * 两个头被同一个 TU 包含时结构体重定义会直接编译失败，用 void* 两边都安全。
+ */
+int mh_art_resolve(int pid, const char *cls, const char *meth, const char *sig,
+		   void *out);
+
 #endif /* MEMHELPER_RESOLVE_H */

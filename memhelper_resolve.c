@@ -1033,6 +1033,32 @@ static int mh_resolve_locked(int pid, const char *cls, const char *meth,
 }
 
 /* ========================= ioctl 分发 ========================= */
+/*
+ * 给 memhelper_auto.c（T3 规则表引擎）用的入口：只解析，不施加。
+ * out = 3×u64 {klass, am, entry}。返回 0 或负的 MH_E_*。
+ */
+int mh_art_resolve(int pid, const char *cls, const char *meth, const char *sig,
+		   void *out)
+{
+	struct mh_name_rep rep;
+	u64 *o = (u64 *)out;
+	int rc;
+
+	if (!cls || !meth || !out || pid <= 0)
+		return -EINVAL;
+
+	mutex_lock(&mh_res_lock);
+	memset(&rep, 0, sizeof(rep));
+	rc = mh_resolve_locked(pid, cls, meth, sig ? sig : "", &rep);
+	mutex_unlock(&mh_res_lock);
+	if (rc)
+		return rc;
+	o[0] = rep.klass;
+	o[1] = rep.am;
+	o[2] = rep.entry;
+	return 0;
+}
+
 static void mh_fill_out_copy(unsigned long out_ptr, struct mh_name_rep *rep, int rc)
 {
 	rep->err = (rc < 0) ? rc : 0;
