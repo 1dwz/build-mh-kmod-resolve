@@ -1298,6 +1298,7 @@ int cmain(long *sp)
     const char *cmdfile = 0;
     int unload = 0;
     int keep = 0;          /* --keep：开机持久化，收尾不回滚隐身、不卸载 */
+    int attach = 0;        /* --attach：模块已加载，不 finit_module，直接接管 fd（N1 热投递） */
     long i;
     long rc;
 
@@ -1320,6 +1321,7 @@ int cmain(long *sp)
         if (streq_(argv[i], "--ko") && i + 1 < argc) { g_ko = argv[++i]; continue; }
         if (streq_(argv[i], "--unload")) { unload = 1; continue; }
         if (streq_(argv[i], "--keep")) { keep = 1; continue; }
+        if (streq_(argv[i], "--attach")) { attach = 1; continue; }
         if (argv[i][0] == '-') { usage(); sys_exit(3); }
         if (!cmdfile) { cmdfile = argv[i]; continue; }
         usage();
@@ -1327,7 +1329,9 @@ int cmain(long *sp)
     }
     if (!cmdfile) { usage(); sys_exit(3); }
 
-    /* 1) 加载 */
+    /* 1) 加载。--attach 时模块已经在内核里（由上一个进程或开机脚本加载），
+     *    跳过 finit_module 直接找 fd —— fd 由模块的热投递 kprobe 塞进来。 */
+    if (!attach) {
     j_begin("load");
     j_s("ko", g_ko);
     {
@@ -1338,9 +1342,22 @@ int cmain(long *sp)
         sys_close(kfd);
         j_n("rc", rc);
         if (rc != 0) {
-            /* -17：已经加载过。旧 fd 已随上一个进程销毁 ⇒ 谁都接不上，必须先 rmmod */
+            /* -17：已经加载过。旧 fd 已随上一个进程销毁 ⇒ 谁都接不上，必须先 rmmod。
+             * 有了 N1 热投递后，用 --attach 就能接管，不用 rmmod。 */
             j_end_err(rc == -17 ? "E_ALREADY_LOADED_RMMOD_FIRST" : errname_(rc), rc);
             sys_exit(2);
+        }
+        j_end_ok();
+    }
+    } else {
+        j_begin("attach");
+        j_s("ko", g_ko);
+        /* 热投递的 kprobe 挂在 __arm64_sys_openat 上：必须真的做一次 openat 才会被投 fd。
+         * 只 readlinkat 找 fd 是不够的。 */
+        {
+            int tfd = (int)sys_openat(AT_FDCWD, g_ko, O_RDONLY);
+
+            if (tfd >= 0) sys_close(tfd);
         }
         j_end_ok();
     }

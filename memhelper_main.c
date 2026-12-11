@@ -1829,7 +1829,10 @@ static int mh_hot_kp_pre(struct kprobe *p, struct pt_regs *regs)
 			if (current->comm[i] != want[i])
 				return 0;
 	}
-	if (!atomic_try_cmpxchg(&g_hot_guard, 0, 1))
+	/* 注意：不能用 atomic_try_cmpxchg(&v, 0, 1) —— 它的第二个参数是 int*，传 0 就是
+	 * NULL 解引用，实测在 kprobe 里触发 BRK f2000001 直接整机重启（ramoops 已留）。
+	 * 用返回旧值的 atomic_cmpxchg 才安全。 */
+	if (atomic_cmpxchg(&g_hot_guard, 0, 1) != 0)
 		return 0;
 	if (g_hot_pid == current->pid) {          /* 同一进程只投一次 */
 		atomic_set(&g_hot_guard, 0);
