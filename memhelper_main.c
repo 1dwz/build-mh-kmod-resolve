@@ -35,8 +35,18 @@
 #include <asm/ptrace.h>
 #include <linux/kobject.h>
 #include <linux/mm.h>		/* access_process_vm / FOLL_FORCE / get_user_pages_remote */
-#include <asm/cacheflush.h>	/* __flush_icache_range（本机已导出） */
+#include <asm/cacheflush.h>	/* flush_icache_range 的 inline（但设备上它引用的符号不存在） */
+#include <linux/smp.h>		/* kick_all_cpus_sync */
 #include <linux/processor.h>	/* cpu_relax */
+
+/*
+ * 本机内核头（aosp-mirror kernel_common @ f2b154db）里的名字是 `caches_clean_inval_pou`，
+ * 而**设备内核里根本没有这个符号**（`grep -c caches_clean_inval_pou /proc/kallsyms` = 0）；
+ * 设备实际导出的是旧名 `__flush_icache_range`（`__ksymtab___flush_icache_range` = 1）。
+ * 两者语义相同（dc clean+inval 到 PoU、ic inval 到 PoU）；头文件里已无旧名声明，我们自declare。
+ * 这也是 insmod 报 `Unknown symbol caches_clean_inval_pou (err -2)` 的根因。
+ */
+extern void __flush_icache_range(unsigned long start, unsigned long end);
 #include <linux/pid.h>		/* find_get_pid / pid_task / put_pid */
 
 /* 云端会在仓库根生成 payload_blob.h（payload.bin 的 C 数组） */
@@ -1160,11 +1170,13 @@ static int mh_sysfs_hide(int on)
  *   旧规则里「access_process_vm 写路径已代刷 icache」在本机不成立。
  *
  * 解法（依据本机 `__ksymtab_*` 实测）：
- *   * `flush_icache_range`（arm64 的 `__flush_icache_range` 已导出，头文件里是静态 inline）；
- *     它跑 `dc civac`（广播到 PoC） + `ic ivau`（广播到 PoU），所以**只在本 CPU 调一次即可**，
- *     不需要 on_each_cpu。
- *   * 但它要的是**内核线性映射 VA**，所以我们得先把用户地址变成 struct page：
+ *   * `__flush_icache_range`（旧名，设备内核实际导出的那个，符号名与头文件里的新名不一致）；
+ *     它跑 dc clean+inval 到 PoU + ic inval 到 PoU（都是广播式），所以**只在本 CPU 调一次即可**；
+ *     再补一个 `kick_all_cpus_sync()`（导出）让其它 CPU 走 context sync。
+ *   * 它要的是**内核线性映射 VA**，所以我们得先把用户地址变成 struct page：
  *     `down_read_trylock`（导出，是真函数） + `get_user_pages_remote`（导出）→ `page_to_phys` + `__va`。
+ *     （内核自己给用户映射刷 icache 时也是用 `page_address(page)` 这种线性 VA，见
+ *      arch/arm64/mm/flush.c 的 `sync_icache_aliases` 调用点。）
  *   * `up_read` / `__put_page` / `mmput` / `get_task_mm` 都已导出。
  *   * 本机 `struct mm_struct` 用的字段名是 **`mmap_lock`**（Android 5.10 已回移重命名），
  *     不是主线 5.10 的 `mmap_sem`——首轮编译报 "no member named 'mmap_sem'" 才发现的。
@@ -1219,8 +1231,10 @@ static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 
 	off = addr & ~PAGE_MASK;
 	kva = (unsigned long)__va(page_to_phys(pg)) + off;
-	/* 用头文件里的静态 inline（arm64 要求内核线性 VA），不自己声明 __flush_icache_range */
-	flush_icache_range(kva, kva + len);
+	/* dc clean+inval 到 PoU + ic inval 到 PoU（广播式，任意 CPU 调一次即可） */
+	__flush_icache_range(kva, kva + len);
+	/* 再让其它 CPU 走一次 context synchronization 事件（导出符号，别用头文件里的 inline） */
+	kick_all_cpus_sync();
 	__put_page(pg);
 	mh_icache_hits++;
 	ret = 0;
