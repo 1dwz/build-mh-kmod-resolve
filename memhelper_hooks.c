@@ -133,6 +133,16 @@ static void mh_hk_scpy(char *d, const char *s, int cap)
 	d[i] = 0;
 }
 
+static bool mh_hk_memeq(const u8 *a, const u8 *b, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		if (a[i] != b[i])
+			return false;
+	return true;
+}
+
 /* ========================= 存档 ========================= */
 static int mh_hk_stash_add(int pid, u32 kind, u64 slot, u64 old)
 {
@@ -222,7 +232,7 @@ static u64 mh_hk_gadget(int pid, u32 imm)
 				break;		/* 这一页读不到，换下一个 vma */
 			scanned += (u64)got;
 			for (k = 0; k + 8 <= got; k += 4) {
-				if (!memcmp(mh_hk_buf + k, pat, 8))
+				if (mh_hk_memeq(mh_hk_buf + k, pat, 8))
 					return maps[i].start + off + (u64)k;
 			}
 		}

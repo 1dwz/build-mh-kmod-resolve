@@ -136,4 +136,7 @@ int mh_resolve_cmd(unsigned int nr, unsigned long arg);
 int mh_art_resolve(int pid, const char *cls, const char *meth, const char *sig,
 		   void *out);
 
+/* 只要类地址（VHOOK 按 index 定位槽位时用）；返回 0 或负的 MH_E_* */
+int mh_art_class(int pid, const char *cls, __u64 *klass_out);
+
 #endif /* MEMHELPER_RESOLVE_H */

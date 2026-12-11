@@ -67,6 +67,8 @@ struct mh_hook_rep {
 	__u64 old;	/* 写前原值 */
 	__u64 newv;	/* 写入值 */
 	__u64 aux;	/* 诊断：load_bias / vtable 长度 / .rela.plt 条数 … */
+	__u64 klass_hint;	/* VHOOK：解析到的 Class* */
+	__u64 vtable_ptr;	/* VHOOK：Class+0x24 的原始值（instantiable 应为 0） */
 	__s32 err;
 	__u32 index;
 	__u32 entries;	/* restore: 还原条数 */
@@ -74,7 +76,11 @@ struct mh_hook_rep {
 	__u32 resv;
 };
 
-/* ioctl 32..35 的分发（也由 ioctl 25 的 mux 位转发进来，同一个函数） */
-int mh_hooks_cmd(unsigned int nr, unsigned long arg);
+/*
+ * ioctl 32..35 的分发（也由 ioctl 25 的 mux 位转发进来，同一个凨数）。
+ * 声明成 weak：万一某次构建里 Makefile 没带 memhelper_hooks.o，
+ * 模块仍然能编并能加载（mux 路径返回 -ENOTTY），而不是直接链接失败。
+ */
+extern int mh_hooks_cmd(unsigned int nr, unsigned long arg) __attribute__((weak));
 
 #endif /* MEMHELPER_HOOKS_H */

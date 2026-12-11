@@ -1244,6 +1244,22 @@ int mh_art_resolve(int pid, const char *cls, const char *meth, const char *sig,
 	return 0;
 }
 
+/* 只解析类地址（VHOOK 用） */
+int mh_art_class(int pid, const char *cls, __u64 *klass_out)
+{
+	struct mh_name_rep rep;
+	int rc;
+
+	if (!cls || !klass_out || pid <= 0)
+		return -EINVAL;
+
+	mutex_lock(&mh_res_lock);
+	memset(&rep, 0, sizeof(rep));
+	rc = mh_locate_class(pid, cls, &rep, klass_out);
+	mutex_unlock(&mh_res_lock);
+	return rc;
+}
+
 static void mh_fill_out_copy(unsigned long out_ptr, struct mh_name_rep *rep, int rc)
 {
 	rep->err = (rc < 0) ? rc : 0;
@@ -1273,8 +1289,11 @@ int mh_resolve_cmd(unsigned int nr, unsigned long arg)
 	 * arg 原样转发（hooks 有自己的结构）。等 main.c 加上 32..35 的 range check 后，
 	 * 两条入口走的是同一个 mh_hooks_cmd()，行为完全一致。
 	 */
-	if (req.flags & MH_NM_F_MUX)
+	if (req.flags & MH_NM_F_MUX) {
+		if (!mh_hooks_cmd)
+			return -ENOTTY;   /* 本次构建没链 memhelper_hooks.o */
 		return mh_hooks_cmd((req.flags >> MH_NM_F_MUX_SHIFT) & 0xff, arg);
+	}
 
 	if (!req.pid || !req.cls || !req.meth)
 		return -EINVAL;
