@@ -387,6 +387,8 @@ static int mh_apply_one(int pid, u32 idx)
 	mh_ar_stat.applied++;
 	mh_ar_stat.last_pid = pid;
 	mh_ar_stat.last_rule = idx;
+	pr_info("memhelper: AUTO   rule=%u pid=%d %s.%s%s applied=%u\n",
+		idx, pid, cls, mth, sig, mh_ar_stat.applied);
 	return 0;
 }
 
@@ -433,7 +435,10 @@ static void mh_ar_scan(void)
 			rcu_read_unlock();
 
 			if (mutex_trylock(&mh_ar_lock)) {
-				mh_apply_one(pid, i);
+				int arc = mh_apply_one(pid, i);
+				if (arc && mh_ar_stat.errors <= 3)
+					pr_info("memhelper: AUTO   rule=%u pid=%d FAIL rc=%d\n",
+						i, pid, arc);
 				mutex_unlock(&mh_ar_lock);
 			}
 			rcu_read_lock();
