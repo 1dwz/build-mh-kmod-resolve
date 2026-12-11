@@ -18,6 +18,7 @@
  *               登记补丁并立即写入（ioctl 21）
  *   v           写回全部原字节（ioctl 22）
  *   w           读补丁表状态（ioctl 23，cnt<<24|applied<<16|hits）
+ *   i           读 icache 刷成功次数（ioctl 24）
  *   a <path>    touch 一个文件（给 lab 靶标发“跑一次”信号）
  *   e <sec>     批处理里的秒级等待
  *   z           一键恢复全部痕迹开关（卸载前必须先走这条）
@@ -275,7 +276,7 @@ int cmain(long *sp)
 			long s = atoi_(&cmd[1]);
 
 			if (s <= 0) s = 1;
-			while (s-- > 0) sys_sleep(950000000L);
+			while (s-- > 0) sys_sleep(1);	/* sys_sleep 的单位是**秒** */
 			continue;
 		}
 		if (cmd[0] == 'a') {
@@ -396,6 +397,11 @@ int cmain(long *sp)
 			rc = sys_ioctl(mfd, 0x4617UL, 0);   /* PATCHSTAT（ioctl 23） */
 			puts_("[memd] patchstat="); puthex((u64)rc);
 			puts_(" (cnt<<24|applied<<16|hits)\n");
+			continue;
+		}
+		if (cmd[0] == 'i') {
+			rc = sys_ioctl(mfd, 0x4618UL, 0);   /* ICACHEHITS（ioctl 24） */
+			puts_("[memd] icache_hits="); putdec(rc); puts_("\n");
 			continue;
 		}
 		if (cmd[0] == 't') {

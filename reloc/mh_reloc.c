@@ -104,8 +104,11 @@ mh_uint mh_reloc_classify(mh_u32 in, mh_u64 pc, mh_u64 *target)
         return MH_RK_TBZ;
     }
 
-    /* LDR/LDRSW/PRFM (literal, GPR): bits[29:26]=0110 */
-    if ((in & 0x3C000000u) == 0x18000000u) {
+    /* LDR/LDRSW/PRFM (literal, GPR): bits[29:24]=011000
+     * 注意必须连 bit[25:24]=00 一起判：只掩 0x3C000000（bits29:26）会把
+     * FMOV/SCVTF 这类 0x1E/0x1F 开头的 SIMD 转换指令误判成字面量加载，
+     * 进而把它们的 imm19 位改写掉 → SIGILL。这是本测试实测抓到的 bug。 */
+    if ((in & 0x3F000000u) == 0x18000000u) {
         if (target) *target = (mh_u64)((mh_i64)pc + x_imm19(in));
         switch (in >> 30) {
         case 0: case 1: return MH_RK_LDR_LIT;
@@ -114,8 +117,8 @@ mh_uint mh_reloc_classify(mh_u32 in, mh_u64 pc, mh_u64 *target)
         }
     }
 
-    /* LDR S/D/Q (literal, SIMD&FP): bits[29:26]=0111 */
-    if ((in & 0x3C000000u) == 0x1C000000u) {
+    /* LDR S/D/Q (literal, SIMD&FP): bits[29:24]=011100 */
+    if ((in & 0x3F000000u) == 0x1C000000u) {
         if (target) *target = (mh_u64)((mh_i64)pc + x_imm19(in));
         return MH_RK_SIMD_LIT;
     }
