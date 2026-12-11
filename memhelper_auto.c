@@ -121,8 +121,10 @@
 #define MH_AR_MAX_XR     32     /* 目标可执行区段快照上限 */
 
 #define MH_AR_POLL_MS    100    /* N4：轮询粒度 */
-#define MH_GC_BUDGET     (16UL * 1024 * 1024)   /* N4：每拍最多扫 16 MiB 代码 */
+#define MH_GC_CHUNK      (64UL * 1024)          /* N4：一次 mh_xmm 读 64 KiB（不是一页一页读） */
+#define MH_GC_BUDGET     (32UL * 1024 * 1024)   /* N4：每拍最多扫 32 MiB 代码 */
 #define MH_GC_CAP        (64UL * 1024 * 1024)   /* 认命上限：扫完这么多还是没 gadget 就用 stub */
+#define MH_AR_MAX_HINT   8
 
 /* ============================== 内部状态 ============================== */
 struct mh_ar_pkg {
@@ -175,6 +177,22 @@ static struct mh_astat   mh_ar_stat;
 static int               mh_ar_armed;
 static struct task_struct *mh_ar_task;
 static DEFINE_MUTEX(mh_ar_lock);
+
+/* N4：跨 pid 的 gadget 地址提示缓存。
+ *
+ * 为什么可以跨 pid：ART 的 boot oat 由 zygote 预装载，同一 boot 里所有 app 进程都映在
+ * 同一个虚拟地址（实测 boot-framework.oat 在两次启动的进程里命中同一地址段）。
+ * 所以第一次扫到的地址，下一次 App 冷启可以直接用，**用前先回读校验指令字节** ——
+ * 校验不过就当没有（换 boot / 被别的映射占位 / 进程换了映射）。
+ * 这把「重启 App 后重新扫 6 MB」变成「读 12 字节」。
+ */
+struct mh_ar_hint {
+	int used;
+	u32 pw[3];
+	u32 pn;
+	u64 addr;
+};
+static struct mh_ar_hint mh_ar_hint[MH_AR_MAX_HINT];
 
 /* ============================== 小工具 ============================== */
 static u32 rd32(const void *p) { const u8 *b = p; return b[0] | (b[1] << 8) | (b[2] << 16) | ((u32)b[3] << 24); }
@@ -430,7 +448,7 @@ static int mh_gadget_step(struct mh_ar_gc *gc)
 	u8 *buf;
 	int n, rc = 0;
 
-	buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	buf = kmalloc(MH_GC_CHUNK, GFP_KERNEL);
 	if (!buf)
 		return 2;
 	n = mh_exec_ranges(gc->pid, xr, MH_AR_MAX_XR);
@@ -461,17 +479,16 @@ static int mh_gadget_step(struct mh_ar_gc *gc)
 		if (gc->scanned >= MH_GC_CAP) { rc = 2; break; }
 
 		a = gc->pos;
-		len = PAGE_SIZE;
+		len = (u32)MH_GC_CHUNK;
 		if (a + len > xr[gc->rng].end)
 			len = (u32)(xr[gc->rng].end - a);
 		if (len > budget)
 			len = (u32)budget;
 		got = mh_xmm(gc->pid, (unsigned long)a, buf, (int)len, 0);
 		if (got <= 0) {
-			gc->pos = xr[gc->rng].end;      /* 这页读不动：跳过整页 */
+			gc->pos = xr[gc->rng].end;      /* 整段读不动：跳过这个 vma */
 			continue;
 		}
-		gc->pos += got;
 		gc->scanned += got;
 		budget -= (unsigned long)got;
 
@@ -481,10 +498,16 @@ static int mh_gadget_step(struct mh_ar_gc *gc)
 				gc->state = 1;
 				pr_info("%s: AUTO gadget pat=%08x/%u addr=%llx scanned=%lluK\n",
 					TAG, gc->pw[0], gc->pn, gc->addr, gc->scanned >> 10);
+				mh_hint_put(gc->pw, gc->pn, gc->addr);
 				kfree(buf);
 				return 1;
 			}
 		}
+		/* 前进时保留 plen-4 字节重叠：否则模式恰好跨块边界就漏了 */
+		if (got > (int)plen)
+			gc->pos += (u64)(got - (int)plen + 4);
+		else
+			gc->pos = xr[gc->rng].end;
 	}
 	kfree(buf);
 	if (rc == 2)
