@@ -83,8 +83,17 @@
 
 #define MH_TBI			0x00FFFFFFFFFFFFFFULL
 
-/* ---- vma 小表：放锁前拷出来，放锁后再读内存 ---- */
-#define MH_MAX_VMA	2048
+/* ---- vma 筛选表 ----
+ * 目标进程实测有 6916 条 vma（每个线程 2~3 条 [anon:stack_and_tls]），全量表既浪费内存
+ * 又会被截断（第一次上机就是这样：表满 2048 → libart 在 3952 行 → E_NO_LIBART）。
+ * 所以一次遍历只留两类候选，各自有硬上界：
+ *   heap：匿名 + 可读可写 + >= 2 MiB（ART 各个 heap space 一定是进程里最大的几块）
+ *   exec：file-backed + 可执行（给 stub 找页尾 slack）
+ * 而且**放锁之后**才读目标内存：access_process_vm 内部要 take mmap_lock，持锁嵌套会自锁。
+ */
+#define MH_MAX_HEAPV	16
+#define MH_MAX_EXECV	8
+#define MH_HEAPV_MIN	(2UL << 20)
 
 struct mh_vma_ent {
 	u64 start;
@@ -94,13 +103,17 @@ struct mh_vma_ent {
 	char name[40];		/* vm_file 的 d_name.name 前 39 字节 */
 };
 
-static struct mh_vma_ent mh_vmas[MH_MAX_VMA];
-static int mh_vma_cnt;
+static struct mh_vma_ent mh_heapv[MH_MAX_HEAPV];
+static int mh_heapv_cnt;
+static struct mh_vma_ent mh_execv[MH_MAX_EXECV];
+static int mh_execv_cnt;
+static u64 mh_libart_base;
+static u32 mh_vma_total;
 static bool mh_vma_trunc;
 
 /* ---- 扫描/字符串缓冲（凭 mutex 串行，所以可以安全复用） ---- */
-#define MH_SCAN_CHUNK	65536
-#define MH_SCAN_CAP	(768UL << 20)	/* 单次 resolve 的 heap 扫描上限 */
+#define MH_SCAN_CHUNK	262144
+#define MH_SCAN_CAP	(768UL << 20)	/* 单次 resolve 的 heap 扫描上限（超了报 scanned_mb 供归因） */
 
 static u8 mh_scanbuf[MH_SCAN_CHUNK];
 static u8 mh_strbuf[640];
@@ -250,15 +263,54 @@ static u16 mh_r16(int pid, u64 a)
 }
 
 /* ========================= vma 表 ========================= */
-static int mh_dump_vmas(int pid)
+static bool mh_name_has(const char *hay, const char *needle);
+
+/* 降序插值，表满就丢掉最小的（heap space 一定是最大的那几块，所以这条规则够用） */
+static void mh_keep_largest(struct mh_vma_ent *arr, int *cnt, int cap,
+			    const struct mh_vma_ent *e)
+{
+	int i, n = *cnt, k;
+	u64 sz = e->end - e->start;
+
+	for (i = 0; i < n; i++) {
+		if (sz > arr[i].end - arr[i].start)
+			break;
+	}
+	if (i >= cap)
+		return;
+	if (n < cap)
+		n++;
+	for (k = n - 1; k > i; k--)
+		arr[k] = arr[k - 1];
+	arr[i] = *e;
+	*cnt = n;
+}
+
+static void mh_sort_by_start(struct mh_vma_ent *arr, int n)
+{
+	int i, j;
+
+	for (i = 1; i < n; i++) {
+		struct mh_vma_ent t = arr[i];
+
+		for (j = i - 1; j >= 0 && arr[j].start > t.start; j--)
+			arr[j + 1] = arr[j];
+		arr[j + 1] = t;
+	}
+}
+
+static int mh_scan_vmas(int pid)
 {
 	struct pid *p;
 	struct task_struct *t;
 	struct mm_struct *mm;
 	struct vm_area_struct *v;
-	int n = 0, i;
+	int i;
 
-	mh_vma_cnt = 0;
+	mh_heapv_cnt = 0;
+	mh_execv_cnt = 0;
+	mh_libart_base = 0;
+	mh_vma_total = 0;
 	mh_vma_trunc = false;
 
 	p = find_get_pid(pid);
@@ -285,24 +337,24 @@ static int mh_dump_vmas(int pid)
 	}
 
 	for (v = mm->mmap; v; v = v->vm_next) {
-		struct mh_vma_ent *e;
+		struct mh_vma_ent e;
+		u64 size;
 
-		if (n >= MH_MAX_VMA) {
+		if (++mh_vma_total > 200000) {	/* 硬上界，防止病态进程拖死 ioctl */
 			mh_vma_trunc = true;
 			break;
 		}
-		e = &mh_vmas[n++];
-		e->start = v->vm_start;
-		e->end = v->vm_end;
-		e->prot = 0;
+		e.start = v->vm_start;
+		e.end = v->vm_end;
+		e.prot = 0;
 		if (v->vm_flags & VM_READ)
-			e->prot |= 1;
+			e.prot |= 1;
 		if (v->vm_flags & VM_WRITE)
-			e->prot |= 2;
+			e.prot |= 2;
 		if (v->vm_flags & VM_EXEC)
-			e->prot |= 4;
-		e->has_file = v->vm_file ? 1 : 0;
-		e->name[0] = 0;
+			e.prot |= 4;
+		e.has_file = v->vm_file ? 1 : 0;
+		e.name[0] = 0;
 		if (v->vm_file) {
 			const unsigned char *nm =
 				v->vm_file->f_path.dentry->d_name.name;
@@ -310,18 +362,35 @@ static int mh_dump_vmas(int pid)
 			if (nm) {
 				int k = 0;
 
-				while (nm[k] && k < (int)sizeof(e->name) - 1) {
-					e->name[k] = (char)nm[k];
+				while (nm[k] && k < (int)sizeof(e.name) - 1) {
+					e.name[k] = (char)nm[k];
 					k++;
 				}
-				e->name[k] = 0;
+				e.name[k] = 0;
 			}
 		}
+		if (e.end <= e.start)
+			continue;
+		size = e.end - e.start;
+
+		/* libart 基址 = 地址最低的那条 libart.so 映射（= artwalk find_libart 的第一个命中） */
+		if (e.has_file && !mh_libart_base && mh_name_has(e.name, "libart.so"))
+			mh_libart_base = e.start;
+
+		/* stub slack 候选：file-backed 可执行段 */
+		if (e.has_file && (e.prot & 4) && size >= 0x2000)
+			mh_keep_largest(mh_execv, &mh_execv_cnt, MH_MAX_EXECV, &e);
+
+		/* heap 候选：匿名 + 可读可写 + 大块 */
+		if (!e.has_file && (e.prot & 3) == 3 && size >= MH_HEAPV_MIN)
+			mh_keep_largest(mh_heapv, &mh_heapv_cnt, MH_MAX_HEAPV, &e);
 	}
 	up_read(&mm->mmap_lock);
 	mmput(mm);
-	mh_vma_cnt = n;
-	return n;
+
+	/* 按地址升序扫，与 artwalk（按 maps 顺序）一致 */
+	mh_sort_by_start(mh_heapv, mh_heapv_cnt);
+	return (int)mh_vma_total;
 }
 
 static bool mh_name_has(const char *hay, const char *needle)
@@ -340,27 +409,13 @@ static bool mh_name_has(const char *hay, const char *needle)
 	return false;
 }
 
-/* libart 基址 = 地址最低的那条 libart.so 映射（= artwalk find_libart 的第一个命中） */
-static u64 mh_find_libart(void)
-{
-	int i;
-
-	for (i = 0; i < mh_vma_cnt; i++) {
-		if (!mh_vmas[i].has_file)
-			continue;
-		if (mh_name_has(mh_vmas[i].name, "libart.so"))
-			return mh_vmas[i].start;
-	}
-	return 0;
-}
-
 /* ========================= 锚点链 ========================= */
 static int mh_chain_init(int pid)
 {
 	memset(&g, 0, sizeof(g));
 	g.pid = pid;
 
-	g.libart = mh_find_libart();
+	g.libart = mh_libart_base;
 	if (!g.libart)
 		return MH_E_NO_LIBART;
 	g.runtime = mh_r64(pid, g.libart + MH_RT_INSTANCE_OFF);
@@ -650,19 +705,11 @@ static void mh_scan_heap(int pid, const char *want, struct mh_find_res *r)
 	int i;
 	u64 scanned = 0;
 
-	for (i = 0; i < mh_vma_cnt; i++) {
-		struct mh_vma_ent *e = &mh_vmas[i];
+	for (i = 0; i < mh_heapv_cnt; i++) {
+		struct mh_vma_ent *e = &mh_heapv[i];
 		u64 size, off;
 
-		if (e->has_file)
-			continue;
-		if ((e->prot & 3) != 3)
-			continue;
-		if (e->end <= e->start)
-			continue;
 		size = e->end - e->start;
-		if (size < 0x1000)
-			continue;
 
 		for (off = 0; off < size; off += MH_SCAN_CHUNK) {
 			u64 want_n = size - off;
@@ -765,18 +812,12 @@ static u64 mh_find_slack(int pid)
 {
 	int i;
 
-	for (i = 0; i < mh_vma_cnt; i++) {
-		struct mh_vma_ent *e = &mh_vmas[i];
+	for (i = 0; i < mh_execv_cnt; i++) {
+		struct mh_vma_ent *e = &mh_execv[i];
 		u8 buf[64];
 		u64 size, tail;
 		int k, z = 0;
 
-		if (!(e->prot & 4))
-			continue;
-		if (!e->has_file)
-			continue;	/* 不用匿名可执行页，那是检测面 */
-		if (e->end <= e->start)
-			continue;
 		size = e->end - e->start;
 		if (size < 0x2000)
 			continue;
@@ -911,10 +952,10 @@ static int mh_resolve_locked(int pid, const char *cls, const char *meth,
 	if (!want[0] || !meth[0])
 		return MH_E_BAD_NAME;
 
-	rc = mh_dump_vmas(pid);
+	rc = mh_scan_vmas(pid);
 	if (rc < 0)
 		return rc;
-	rep->vmas = (u32)mh_vma_cnt;
+	rep->vmas = mh_vma_total;
 
 	rc = mh_chain_init(pid);
 	if (rc)
