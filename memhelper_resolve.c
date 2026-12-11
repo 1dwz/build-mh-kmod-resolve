@@ -92,7 +92,7 @@
  * 而且**放锁之后**才读目标内存：access_process_vm 内部要 take mmap_lock，持锁嵌套会自锁。
  */
 #define MH_MAX_HEAPV	16
-#define MH_MAX_EXECV	8
+#define MH_MAX_EXECV	16
 #define MH_HEAPV_MIN	(2UL << 20)
 
 struct mh_vma_ent {
@@ -100,6 +100,7 @@ struct mh_vma_ent {
 	u64 end;
 	u32 prot;		/* 1=r 2=w 4=x */
 	u8 has_file;
+	u8 shared;		/* VM_SHARED：这种映射 FOLL_FORCE 写不进去，直接排除 */
 	char name[40];		/* vm_file 的 d_name.name 前 39 字节 */
 };
 
@@ -354,6 +355,7 @@ static int mh_scan_vmas(int pid)
 		if (v->vm_flags & VM_EXEC)
 			e.prot |= 4;
 		e.has_file = v->vm_file ? 1 : 0;
+		e.shared = (v->vm_flags & VM_SHARED) ? 1 : 0;
 		e.name[0] = 0;
 		if (v->vm_file) {
 			const unsigned char *nm =
@@ -377,8 +379,8 @@ static int mh_scan_vmas(int pid)
 		if (e.has_file && !mh_libart_base && mh_name_has(e.name, "libart.so"))
 			mh_libart_base = e.start;
 
-		/* stub slack 候选：file-backed 可执行段 */
-		if (e.has_file && (e.prot & 4) && size >= 0x2000)
+		/* stub slack 候选：file-backed、私有、可执行段 */
+		if (e.has_file && !e.shared && (e.prot & 4) && size >= 0x2000)
 			mh_keep_largest(mh_execv, &mh_execv_cnt, MH_MAX_EXECV, &e);
 
 		/* heap 候选：匿名 + 可读可写 + 大块 */
@@ -808,30 +810,76 @@ static int mh_find_method(int pid, u64 cls, const char *meth, const char *sig,
  * **页尾 slack**（vma 末尾 8 字节全 0）—— 不新增 vma，maps 行数不变（D4）。
  * 找不到 slack 就返回 MH_E_NO_SLACK，调用方可以改走 gadget 地址（flags = GADGET）。
  */
-static u64 mh_find_slack(int pid)
+/* 在候选地址写 8 字节并回读校验；成功返回 0 */
+static int mh_try_write_code(int pid, u64 addr, const u32 *insn)
 {
-	int i;
+	u8 back[8];
 
-	for (i = 0; i < mh_execv_cnt; i++) {
-		struct mh_vma_ent *e = &mh_execv[i];
-		u8 buf[64];
-		u64 size, tail;
-		int k, z = 0;
+	if (mh_wr(pid, addr, (void *)insn, 8) != 8)
+		return -EIO;
+	if (mh_rd(pid, addr, back, 8) != 8)
+		return -EIO;
+	if (__builtin_memcmp(back, insn, 8)) {
+		u8 z[8] = { 0 };
 
-		size = e->end - e->start;
-		if (size < 0x2000)
-			continue;
-		tail = e->end - sizeof(buf);
-		if (tail & 3)
-			continue;
-		if (mh_rd(pid, tail, buf, (u32)sizeof(buf)) != (int)sizeof(buf))
-			continue;
-		for (k = (int)sizeof(buf) - 8; k < (int)sizeof(buf); k++)
-			if (buf[k] == 0)
-				z++;
-		if (z != 8)
-			continue;
-		return tail;
+		mh_wr(pid, addr, z, 8);		/* 校验不过就尽量恢复原样 */
+		return -EIO;
+	}
+	mh_flush_icache(pid, (unsigned long)addr, 8);
+	return 0;
+}
+
+/*
+ * stub：在内核里生成 `mov w0,#imm; ret`（8 字节），落到目标某个「私有 + file-backed +
+ * 可执行」段的页尾 slack —— 不新增 vma，maps 行数不变（D4）。
+ * 两级搜索：① vma 末尾 16 字节全 0（最安全的段尾填充）② 最后一页里任意 16 字节对齐的
+ * 全 0 跑（.text 的尾部对齐填充）。每一处都**先写后回读**，写不进就换下一个候选。
+ * 都找不到返回 0，调用方可以改走 gadget（flags = GADGET）。
+ */
+static u64 mh_place_stub(int pid, const u32 *insn)
+{
+	int i, tier;
+	u64 size;
+
+	for (tier = 0; tier < 2; tier++) {
+		for (i = 0; i < mh_execv_cnt; i++) {
+			struct mh_vma_ent *e = &mh_execv[i];
+			u8 buf[64];
+			u64 at;
+
+			size = e->end - e->start;
+			if (size < 0x2000)
+				continue;
+
+			if (tier == 0) {
+				at = e->end - 16;
+				if (mh_rd(pid, at, buf, 16) != 16)
+					continue;
+				if (buf[0] || buf[1] || buf[2] || buf[3] ||
+				    buf[4] || buf[5] || buf[6] || buf[7] ||
+				    buf[8] || buf[9] || buf[10] || buf[11] ||
+				    buf[12] || buf[13] || buf[14] || buf[15])
+					continue;
+				if (!mh_try_write_code(pid, at, insn))
+					return at;
+			} else {
+				/* 最后一页，从高地址往低找一处 16 字节全 0 的 4 字节对齐位 */
+				u64 base = e->end - 0x1000;
+
+				for (at = e->end - 16; at + 16 <= e->end && at >= base;
+				     at -= 4) {
+					if (mh_rd(pid, at, buf, 16) != 16)
+						break;
+					if (buf[0] || buf[1] || buf[2] || buf[3] ||
+					    buf[4] || buf[5] || buf[6] || buf[7] ||
+					    buf[8] || buf[9] || buf[10] || buf[11] ||
+					    buf[12] || buf[13] || buf[14] || buf[15])
+						continue;
+					if (!mh_try_write_code(pid, at, insn))
+						return at;
+				}
+			}
+		}
 	}
 	return 0;
 }
@@ -844,19 +892,17 @@ static int mh_apply_entry(int pid, u64 am, u64 value, u32 flags,
 	int n;
 
 	if (flags & MH_APPLY_F_STUB) {
-		u64 stub = mh_find_slack(pid);
 		u32 imm = (u32)value;
 		u32 insn[2];
+		u64 stub;
 
 		if (value > 0xffff)
 			return -EINVAL;
-		if (!stub)
-			return MH_E_NO_SLACK;
 		insn[0] = 0x52800000u | ((imm & 0xffff) << 5);	/* mov w0, #imm */
 		insn[1] = 0xD65F03C0u;				/* ret */
-		if (mh_wr(pid, stub, insn, 8) != 8)
-			return MH_E_SHORT_READ;
-		mh_flush_icache(pid, (unsigned long)stub, 8);
+		stub = mh_place_stub(pid, insn);
+		if (!stub)
+			return MH_E_NO_SLACK;
 		rep->stub = stub;
 		newval = stub;
 	} else if (flags & MH_APPLY_F_GADGET) {
