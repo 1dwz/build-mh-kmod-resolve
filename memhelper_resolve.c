@@ -57,6 +57,7 @@
 #include <linux/string.h>
 
 #include "memhelper_resolve.h"
+#include "memhelper_hooks.h"	/* N7/N8：25 的 mux 转发目标 */
 
 #define TAG "memhelper"
 
@@ -1320,4 +1321,119 @@ int mh_resolve_cmd(unsigned int nr, unsigned long arg)
 	if (rc)
 		pr_info("%s: resolve nr=%u pid=%u err=%d\n", TAG, nr, req.pid, rc);
 	return rc;
+}
+
+/* ========================= 映射探测（给 memhelper_hooks.c 复用） =========================
+ *
+ * which == 0 ：主可执行（用 mm->exe_file 指针相等，精确；不靠路径字符串）
+ * which == 1 ：文件名子串匹配（模块名）
+ * which == 2 ：所有可执行映射（gadget 扫描）
+ * name 存的是路径**尾部 47 字节**（长路径前面被砍，basename 一定在）。
+ */
+static int mh_maps_filter(int pid, struct mh_map *out, int cap, int which,
+			  const char *needle)
+{
+	struct pid *p;
+	struct task_struct *t;
+	struct mm_struct *mm;
+	struct vm_area_struct *v;
+	struct file *exe;
+	int n = 0, i;
+
+	if (!out || cap <= 0)
+		return -EINVAL;
+
+	p = find_get_pid(pid);
+	if (!p)
+		return MH_E_NO_TASK;
+	t = pid_task(p, PIDTYPE_PID);
+	if (!t) {
+		put_pid(p);
+		return MH_E_NO_TASK;
+	}
+	mm = get_task_mm(t);
+	put_pid(p);
+	if (!mm)
+		return MH_E_NO_TASK;
+
+	for (i = 0; i < 200; i++) {
+		if (down_read_trylock(&mm->mmap_lock))
+			break;
+		cpu_relax();
+	}
+	if (i == 200) {
+		mmput(mm);
+		return -EAGAIN;
+	}
+
+	exe = mm->exe_file;
+	for (v = mm->mmap; v; v = v->vm_next) {
+		const unsigned char *nm;
+		char full[64];
+		int k = 0, fl;
+
+		if (n >= cap)
+			break;
+		if (v->vm_end <= v->vm_start)
+			continue;
+		if (which == 0) {
+			if (!exe || v->vm_file != exe)
+				continue;
+		} else if (which == 2) {
+			if (!(v->vm_flags & VM_EXEC))
+				continue;
+		} else {
+			if (!v->vm_file)
+				continue;
+		}
+
+		full[0] = 0;
+		if (v->vm_file) {
+			nm = v->vm_file->f_path.dentry->d_name.name;
+			if (nm) {
+				while (nm[k] && k < (int)sizeof(full) - 1) {
+					full[k] = (char)nm[k];
+					k++;
+				}
+				full[k] = 0;
+			}
+		}
+		if (which == 1 && !mh_name_has(full, needle))
+			continue;
+
+		out[n].start = v->vm_start;
+		out[n].end = v->vm_end;
+		fl = 0;
+		if (v->vm_flags & VM_READ)
+			fl |= 1;
+		if (v->vm_flags & VM_WRITE)
+			fl |= 2;
+		if (v->vm_flags & VM_EXEC)
+			fl |= 4;
+		out[n].prot = (u32)fl;
+		out[n].shared = (v->vm_flags & VM_SHARED) ? 1 : 0;
+		/* 只留尾部 47 字节（长路径的 basename 不会丢） */
+		mh_scpy(out[n].name, full, (int)sizeof(out[n].name));
+		n++;
+	}
+	up_read(&mm->mmap_lock);
+	mmput(mm);
+	return n;
+}
+
+int mh_maps_of_exe(int pid, struct mh_map *out, int cap)
+{
+	return mh_maps_filter(pid, out, cap, 0, NULL);
+}
+
+int mh_maps_by_name(int pid, const char *needle, struct mh_map *out, int cap)
+{
+	if (!needle || !needle[0])
+		return -EINVAL;
+	return mh_maps_filter(pid, out, cap, 1, needle);
+}
+
+int mh_maps_exec(int pid, struct mh_map *out, int cap)
+{
+	return mh_maps_filter(pid, out, cap, 2, NULL);
 }
