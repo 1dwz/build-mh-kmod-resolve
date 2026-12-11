@@ -36,6 +36,7 @@
 #include <linux/kobject.h>
 #include <linux/mm.h>		/* access_process_vm / FOLL_FORCE / get_user_pages_remote */
 #include <asm/cacheflush.h>	/* flush_icache_range 的 inline（但设备上它引用的符号不存在） */
+#include <linux/cache.h>		/* cache_line_size() / L1_CACHE_BYTES */
 #include <linux/page_ref.h>	/* page_ref_dec_and_test（inline，无符号依赖） */
 #include <linux/smp.h>		/* kick_all_cpus_sync */
 #include <linux/processor.h>	/* cpu_relax */
@@ -48,6 +49,8 @@
  * 这也是 insmod 报 `Unknown symbol caches_clean_inval_pou (err -2)` 的根因。
  */
 extern void __flush_icache_range(unsigned long start, unsigned long end);
+/* 注意：上面这个声明**不用**了（原因见 mh_flush_icache_kva 注释），保留仅为记录；
+ * 真正用的是自包含的 dc cvau / ic ialluis 内联序列。 */
 #include <linux/pid.h>		/* find_get_pid / pid_task / put_pid */
 
 /* 云端会在仓库根生成 payload_blob.h（payload.bin 的 C 数组） */
@@ -1185,6 +1188,39 @@ static int mh_sysfs_hide(int on)
  * 不能用 `mmap_read_lock()`：它展开出的 `rwsem_down_read_slowpath` 本机**未导出**，
  * insmod 会直接 Unknown symbol。所以用 trylock + 有限次自旋（拿不到就报 EAGAIN，不静默略过）。
  */
+/*
+ * 刷 icache：**全自包含，不依赖任何内核符号**
+ *
+ * 为什么不调内核的：
+ *   1) 头文件里的 `flush_icache_range()` 展开成 `caches_clean_inval_pou()`，而**设备内核里
+ *      根本没有这个符号**（`sym=0`）→ insmod 报 Unknown symbol。
+ *   2) 设备导出的是旧名 `__flush_icache_range`，但它只是 `ic ivau`（按 VA 失效），
+ *      而 AOSP 自己在 `arch/arm64/mm/flush.c:sync_icache_aliases()` 里写得很清楚：
+ *        `if (icache_is_aliasing()) { dcache_clean_pou(); icache_inval_all_pou(); }`
+ *      —— **I-cache 是 VIPT aliasing 时按 VA 失效不够，必须 `ic ialluis` 全刷**。
+ *      实测正好如此：用 `__flush_icache_range` 刷完，目标自己读到的是新字节，但执行仍旧指令。
+ *   3) 所以按 `sync_icache_aliases` 的 aliasing 分支来：dc clean 到 PoU → ic ialluis → dsb/isb。
+ *      `ic ialluis` 是内共享域广播，一次就失效所有 PE 的 I-cache，不需要逐地址、也不需要 IPI。
+ */
+static void mh_flush_icache_kva(unsigned long kva, unsigned int len)
+{
+	unsigned long a, end = kva + len;
+	unsigned long step = cache_line_size();	/* arm64 = L1_CACHE_BYTES = 64 */
+
+	if (!step)
+		step = 64;
+
+	/* 1) D-cache clean 到 PoU，否则别的 PE 取指时读到的还是旧内存 */
+	for (a = kva & ~(step - 1); a < end; a += step)
+		asm volatile("dc\tcvau, %0" :: "r" (a) : "memory");
+	asm volatile("dsb\tish" ::: "memory");
+
+	/* 2) I-cache 全刷（内共享域广播）+ 上下文同步事件 */
+	asm volatile("ic\tialluis" ::: "memory");
+	asm volatile("dsb\tish" ::: "memory");
+	asm volatile("isb" ::: "memory");
+}
+
 static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 {
 	struct pid *p;
@@ -1232,8 +1268,7 @@ static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 
 	off = addr & ~PAGE_MASK;
 	kva = (unsigned long)__va(page_to_phys(pg)) + off;
-	/* dc clean+inval 到 PoU + ic inval 到 PoU（广播式，任意 CPU 调一次即可） */
-	__flush_icache_range(kva, kva + len);
+	mh_flush_icache_kva(kva, len);
 	/* 再让其它 CPU 走一次 context synchronization 事件（导出符号，别用头文件里的 inline） */
 	kick_all_cpus_sync();
 
