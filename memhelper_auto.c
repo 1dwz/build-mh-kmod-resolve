@@ -43,6 +43,7 @@
 #define HDR_SIZE        256
 #define REC_SIZE        512
 #define REC_COUNT_OFF   0x08
+#define REC_TOTAL_OFF   0x18
 #define REC_RULES_BYTES 0x14
 #define REC_CRC32       0x28
 #define REC_MAGIC_STR   "MHRT"          /* 头 4 字节原样比较，不走端序 */
@@ -465,7 +466,7 @@ int mh_auto_load(const void __user *ubuf, u32 len)
 {
 	u8 hdr[HDR_SIZE];
 	char *blob;
-	u32 nrules, rbytes, crc_expect, crc_got;
+	u32 nrules, rbytes, total, crc_expect, crc_got;
 	int rc = 0;
 
 	if (!ubuf || len < HDR_SIZE || len > 1024 * 1024)
@@ -477,20 +478,22 @@ int mh_auto_load(const void __user *ubuf, u32 len)
 	if (rd16(hdr + 4) != REC_VERSION)
 		return -72;                     /* E_BAD_VERSION */
 	nrules = rd32(hdr + REC_COUNT_OFF);
+	total = rd32(hdr + REC_TOTAL_OFF);
 	rbytes = rd32(hdr + REC_RULES_BYTES);
 	if (nrules == 0 || nrules > MH_AR_MAX_RULES || rbytes != HDR_SIZE + nrules * REC_SIZE ||
-	    rbytes > len)
+	    total < nrules || HDR_SIZE + total * REC_SIZE > len)
 		return -74;                     /* E_INCONSISTENT */
 
-	blob = kmalloc(rbytes, GFP_KERNEL);
+	blob = kmalloc(len, GFP_KERNEL);
 	if (!blob)
 		return -12;
-	if (copy_from_user(blob, ubuf, rbytes)) {
+	if (copy_from_user(blob, ubuf, len)) {
 		kfree(blob);
 		return -14;
 	}
 	crc_expect = rd32(hdr + REC_CRC32);
-	crc_got = mh_crc32((const u8 *)blob + HDR_SIZE, nrules * REC_SIZE);
+	/* CRC32 覆盖整个 records 区（包括 disabled 记录），不只看生效的那几条 */
+	crc_got = mh_crc32((const u8 *)blob + HDR_SIZE, total * REC_SIZE);
 	if (crc_expect != crc_got) {
 		kfree(blob);
 		return -75;                     /* E_BAD_CRC */
