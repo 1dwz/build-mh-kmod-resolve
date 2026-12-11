@@ -45,7 +45,7 @@
 #define REC_COUNT_OFF   0x08
 #define REC_RULES_BYTES 0x14
 #define REC_CRC32       0x28
-#define REC_MAGIC       0x4d485254u     /* "MHRT" */
+#define REC_MAGIC_STR   "MHRT"          /* 头 4 字节原样比较，不走端序 */
 #define REC_VERSION     1
 
 /* header 0x50 起 64 字节 pkg */
@@ -472,7 +472,7 @@ int mh_auto_load(const void __user *ubuf, u32 len)
 		return -22;
 	if (copy_from_user(hdr, ubuf, HDR_SIZE))
 		return -14;
-	if (rd32(hdr) != REC_MAGIC)
+	if (memcmp(hdr, "MHRT", 4) != 0)
 		return -71;                     /* E_BAD_MAGIC */
 	if (rd16(hdr + 4) != REC_VERSION)
 		return -72;                     /* E_BAD_VERSION */
