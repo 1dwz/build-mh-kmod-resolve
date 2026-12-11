@@ -1179,7 +1179,7 @@ static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 	struct mm_struct *mm;
 	struct page *pg = NULL;
 	unsigned long off, kva;
-	int i, got, ret = -ESRCH;
+	int i, ret = -ESRCH;
 	long gup;
 
 	if (!len)
