@@ -56,6 +56,7 @@ extern void __flush_icache_range(unsigned long start, unsigned long end);
 /* 按名字定位并施加（ioctl 25/26/27）：本文件提供 mh_xmm / mh_flush_icache，
  * memhelper_resolve.c 提供解析与施加。两边靠这个头对齐偏移与错误码。 */
 #include "memhelper_resolve.h"
+#include "memhelper_auto.h"
 
 /* 云端会在仓库根生成 payload_blob.h（payload.bin 的 C 数组） */
 #if defined(__has_include)
@@ -322,6 +323,10 @@ static long mh_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	/* 按名字定位并施加（M5 语义层）：25 RESOLVE / 26 APPLY_BY_NAME / 27 RESTORE_BY_NAME */
 	if (_IOC_NR(cmd) >= MH_IOCTL_RESOLVE && _IOC_NR(cmd) <= MH_IOCTL_RESTORE_BY_NAME)
 		return mh_resolve_cmd(_IOC_NR(cmd), arg);
+
+	/* 规则表自动施加引擎（T3）：28 AUTOLOAD / 29 AUTOSTAT / 30 AUTOREVERT / 31 AUTOSTART */
+	if (_IOC_NR(cmd) >= MH_IOCTL_AUTOLOAD && _IOC_NR(cmd) <= MH_IOCTL_AUTOSTART)
+		return mh_auto_cmd(_IOC_NR(cmd), arg);
 
 	priv = file->private_data;
 
@@ -1776,6 +1781,8 @@ static int __init mh_init(void)
 
 static void __exit mh_exit(void)
 {
+	/* 规则表自动施加引擎：先停定时器并释放 blob，再拆钩子 */
+	mh_auto_exit();
 	/* 必须先拆所有 kprobe/kretprobe，再回链，否则卸载时钩子会指向已释放代码 */
 	mh_mod_remove();
 	mh_ksym_remove();

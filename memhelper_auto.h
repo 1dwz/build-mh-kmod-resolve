@@ -26,6 +26,19 @@ struct mh_art_res {
 	u64 entry;      /* 当前 entry_point_from_quick_compiled_code_ */
 };
 
+/* 自动施加引擎的 ioctl（接在按名字定位 25/26/27 之后） */
+#define MH_IOCTL_AUTOLOAD    28      /* arg = struct mh_blob_req*，交一遍完整规则表 */
+#define MH_IOCTL_AUTOSTAT    29      /* arg = struct mh_astat*，取统计 */
+#define MH_IOCTL_AUTOREVERT  30      /* arg = 0，还原全部已施加项（返回还原条数） */
+#define MH_IOCTL_AUTOSTART   31      /* arg = 0，确保定时器在跑 */
+
+/* 规则表 blob 的传输请求：内核不追用户态指针，copy 进来就完事 */
+struct mh_blob_req {
+	__u64 ptr;      /* 用户态 blob 首地址（header 256B + records） */
+	__u32 len;      /* blob 总字节数（至少 header，最大 1 MiB） */
+	__u32 pad;
+};
+
 int  mh_auto_load(const void __user *ubuf, u32 len);
 int  mh_auto_start(void);
 void mh_auto_stop(void);
@@ -33,5 +46,8 @@ int  mh_auto_revert(void);
 void mh_auto_stat(struct mh_astat *out);
 int  mh_auto_armed(void);
 void mh_auto_exit(void);
+
+/* ioctl 分发入口（memhelper_main.c 的 mh_ioctl 里一行调用） */
+int  mh_auto_cmd(unsigned int nr, unsigned long arg);
 
 #endif /* MEMHELPER_AUTO_H */

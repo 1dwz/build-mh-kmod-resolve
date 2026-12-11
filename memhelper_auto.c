@@ -37,6 +37,7 @@
 #include <linux/pid.h>
 
 #include "memhelper_auto.h"
+#include "memhelper_resolve.h"
 
 /* ============================ blob 布局（docs/rule-table.md） ============================ */
 #define HDR_SIZE        256
@@ -100,7 +101,6 @@ struct mh_ar_slot {
 };
 
 static char            *mh_ar_blob;
-static u32              mh_ar_blob_len;
 static u32              mh_ar_nrules;
 static int              mh_ar_armed;
 static struct timer_list mh_ar_timer;
@@ -306,8 +306,11 @@ static int mh_apply_one(int pid, u32 idx)
 			mh_ar_stat.errors++;
 			return rc;
 		}
-		if (res.entry == (pat & 0xffffffffULL) || res.entry == 0) {
-			/* 防御：entry 为 0 说明解析层没读到有效值 */
+		if (res.entry == 0) {
+			/* 防御：解析层没读到有效 entry 时不要往 0 上写 */
+			mh_ar_stat.err = -5;
+			mh_ar_stat.errors++;
+			return -5;
 		}
 		gadget = mh_scan_gadget(pid, pat, 192UL * 1024 * 1024);
 		if (!gadget) {
@@ -491,7 +494,6 @@ int mh_auto_load(const void __user *ubuf, u32 len)
 	mutex_lock(&mh_ar_lock);
 	kfree(mh_ar_blob);
 	mh_ar_blob = blob;
-	mh_ar_blob_len = rbytes;
 	mh_ar_nrules = nrules;
 	memset(mh_ar_slot, 0, sizeof(mh_ar_slot));
 	{
@@ -577,6 +579,39 @@ void mh_auto_exit(void)
 	memset(mh_ar_slot, 0, sizeof(mh_ar_slot));
 	kfree(mh_ar_blob);
 	mh_ar_blob = NULL;
-	mh_ar_blob_len = 0;
 	mh_ar_nrules = 0;
+}
+
+/* ============================ ioctl 分发 ============================ */
+int mh_auto_cmd(unsigned int nr, unsigned long arg)
+{
+	switch (nr) {
+	case MH_IOCTL_AUTOLOAD: {
+		struct mh_blob_req req;
+		int n;
+
+		if (copy_from_user(&req, (const void __user *)arg, sizeof(req)))
+			return -14;
+		if (req.len < 256 || req.len > 1024 * 1024)
+			return -22;
+		n = mh_auto_load((const void __user *)req.ptr, req.len);
+		if (n < 0)
+			return n;
+		mh_auto_start();
+		return n;
+	}
+	case MH_IOCTL_AUTOSTART:
+		return mh_auto_start();
+	case MH_IOCTL_AUTOREVERT:
+		return mh_auto_revert();      /* 内部自己拿 mh_ar_lock，这里不要再拿 */
+	case MH_IOCTL_AUTOSTAT: {
+		struct mh_astat st;
+		mh_auto_stat(&st);
+		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
+			return -14;
+		return 0;
+	}
+	default:
+		return -22;
+	}
 }
