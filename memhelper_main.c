@@ -1160,12 +1160,14 @@ static int mh_sysfs_hide(int on)
  *   旧规则里「access_process_vm 写路径已代刷 icache」在本机不成立。
  *
  * 解法（依据本机 `__ksymtab_*` 实测）：
- *   * `__flush_icache_range` **导出**（ksymtab=1）——arm64 的 flush_icache_range 实体；
+ *   * `flush_icache_range`（arm64 的 `__flush_icache_range` 已导出，头文件里是静态 inline）；
  *     它跑 `dc civac`（广播到 PoC） + `ic ivau`（广播到 PoU），所以**只在本 CPU 调一次即可**，
  *     不需要 on_each_cpu。
  *   * 但它要的是**内核线性映射 VA**，所以我们得先把用户地址变成 struct page：
  *     `down_read_trylock`（导出，是真函数） + `get_user_pages_remote`（导出）→ `page_to_phys` + `__va`。
  *   * `up_read` / `__put_page` / `mmput` / `get_task_mm` 都已导出。
+ *   * 本机 `struct mm_struct` 用的字段名是 **`mmap_lock`**（Android 5.10 已回移重命名），
+ *     不是主线 5.10 的 `mmap_sem`——首轮编译报 "no member named 'mmap_sem'" 才发现的。
  *
  * 不能用 `mmap_read_lock()`：它展开出的 `rwsem_down_read_slowpath` 本机**未导出**，
  * insmod 会直接 Unknown symbol。所以用 trylock + 有限次自旋（拿不到就报 EAGAIN，不静默略过）。
@@ -1197,7 +1199,7 @@ static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 	}
 
 	for (i = 0; i < 200; i++) {
-		if (down_read_trylock(&mm->mmap_sem))
+		if (down_read_trylock(&mm->mmap_lock))
 			break;
 		cpu_relax();
 	}
@@ -1208,7 +1210,7 @@ static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 	}
 
 	gup = get_user_pages_remote(mm, addr & PAGE_MASK, 1, 0, &pg, NULL, NULL);
-	up_read(&mm->mmap_sem);
+	up_read(&mm->mmap_lock);
 	if (gup != 1) {
 		pr_warn("%s: icache flush: gup %lx -> %ld\n", TAG, addr, gup);
 		ret = -EFAULT;
@@ -1217,7 +1219,8 @@ static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 
 	off = addr & ~PAGE_MASK;
 	kva = (unsigned long)__va(page_to_phys(pg)) + off;
-	__flush_icache_range(kva, kva + len);
+	/* 用头文件里的静态 inline（arm64 要求内核线性 VA），不自己声明 __flush_icache_range */
+	flush_icache_range(kva, kva + len);
 	__put_page(pg);
 	mh_icache_hits++;
 	ret = 0;
