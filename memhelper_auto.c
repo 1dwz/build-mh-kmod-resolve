@@ -25,6 +25,8 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/timer.h>
+#include <linux/kthread.h>
+#include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
@@ -104,7 +106,7 @@ struct mh_ar_slot {
 static char            *mh_ar_blob;
 static u32              mh_ar_nrules;
 static int              mh_ar_armed;
-static struct timer_list mh_ar_timer;
+static struct task_struct *mh_ar_task;
 static struct mh_astat  mh_ar_stat;
 static DEFINE_MUTEX(mh_ar_lock);
 static struct mh_ar_slot mh_ar_slot[MH_AR_MAX_RULES];
@@ -449,14 +451,25 @@ static void mh_ar_scan(void)
 	}
 }
 
-static void mh_ar_tick(struct timer_list *unused)
+/*
+ * 为什么是 kthread 不是 timer：
+ * 定时器回调跑在**软中断上下文**，而施加路径会 kmalloc(GFP_KERNEL)、
+ * 拿 mutex、走 access_process_vm（可能拿 mmap_lock 并触发页回收）。
+ * 实测代价：软中断里触发 zram 换入 → 内核 BUG at mm/zsmalloc.c:1265
+ * （zs_map_object 里 `BUG_ON(in_interrupt())`）→ 整机重启。
+ * 所以定时器只负责“该干活了”，真正干活必须在进程上下文 —— 用内核线程。
+ */
+static int mh_ar_thread(void *unused)
 {
-	if (!mh_ar_armed)
-		return;
-	mh_ar_stat.ticks++;
-	mh_ar_scan();
-	if (mh_ar_armed)
-		mod_timer(&mh_ar_timer, jiffies + msecs_to_jiffies(1000));
+	(void)unused;
+	while (!kthread_should_stop()) {
+		msleep(1000);
+		if (kthread_should_stop())
+			break;
+		mh_ar_stat.ticks++;
+		mh_ar_scan();
+	}
+	return 0;
 }
 
 /* ============================ 对外接口 ============================ */
@@ -524,22 +537,31 @@ int mh_auto_load(const void __user *ubuf, u32 len)
 
 int mh_auto_start(void)
 {
-	if (mh_ar_armed)
+	if (mh_ar_task)
 		return 0;
-	timer_setup(&mh_ar_timer, mh_ar_tick, 0);
+	mh_ar_task = kthread_run(mh_ar_thread, NULL, "mh_poller");
+	if (IS_ERR(mh_ar_task)) {
+		int rc = PTR_ERR(mh_ar_task);
+		mh_ar_task = NULL;
+		mh_ar_stat.err = rc;
+		return rc;
+	}
 	mh_ar_armed = 1;
 	mh_ar_stat.armed = 1;
-	mod_timer(&mh_ar_timer, jiffies + msecs_to_jiffies(500));
+	pr_info("memhelper: auto engine started (kthread pid=%d)\n", mh_ar_task->pid);
 	return 0;
 }
 
 void mh_auto_stop(void)
 {
-	if (!mh_ar_armed)
+	struct task_struct *t = mh_ar_task;
+
+	if (!t)
 		return;
+	mh_ar_task = NULL;
 	mh_ar_armed = 0;
-	del_timer_sync(&mh_ar_timer);
 	mh_ar_stat.armed = 0;
+	kthread_stop(t);        /* 只能在别的上下文里调，不能从自己线程里调 */
 }
 
 /* 还原全部已施加项（对应 mhctl revert） */
