@@ -398,11 +398,10 @@ static struct mh_ar_gc *mh_gc_get(int pid, u32 kind, const u32 *pw, u32 pn)
 	for (i = 0; i < MH_AR_MAX_GC; i++) {
 		struct mh_ar_gc *g = &mh_ar_gc[i];
 
-		if (kind == 1 && g->used && g->pid == pid && g->kind == 1 &&
-		    g->pw[0] == pw[0])
-			return g;
-		if (kind == 0 && g->used && g->pid == pid && g->kind == 0 &&
-		    g->pn == pn && !memcmp(g->pw, pw, pn * 4))
+		/* 键必须是整条指令序列：stub 只看 pw[0] 时，0x10000 与 0x20000 会撞成同一个
+		 * 缓存条目 → 第二条规则拿到第一条的值。*/ 
+		if (g->used && g->pid == pid && g->kind == kind && g->pn == pn &&
+		    !memcmp(g->pw, pw, pn * 4))
 			return g;
 		if (!g->used && slot < 0)
 			slot = i;
@@ -901,7 +900,8 @@ static void mh_ar_sweep(void)
 {
 	int i;
 
-	/* 进程换了 / 退出了：旧槽位作废（mm 已消失，没什么可还原的） */
+	/* 进程换了 / 退出了：旧槽位作废（mm 已消失，没什么可还原的）*/
+	mutex_lock(&mh_ar_lock);
 	for (i = 0; i < MH_AR_MAX_SLOT; i++) {
 		if (mh_ar_slot[i].used && mh_ar_slot[i].pid > 0 &&
 		    !mh_pid_alive(mh_ar_slot[i].pid)) {
@@ -916,6 +916,9 @@ static void mh_ar_scan(void)
 	int p;
 	u32 i;
 
+	/* 整趟扫描持锁（阻塞等，不用 trylock）：blob 可能正被 ruleload 换掉，
+	 * 不持锁读到一半就是 use-after-free。代价是 CLI 下发时最多等一拍（≤ 百毫秒级）。 */
+	mutex_lock(&mh_ar_lock);
 	for (p = 0; p < MH_AR_MAX_PKG; p++) {
 		struct mh_ar_pkg *pk = &mh_ar_pkg[p];
 
@@ -940,7 +943,7 @@ static void mh_ar_scan(void)
 				continue;
 			mh_ar_stat.scanned++;
 
-			if (mutex_trylock(&mh_ar_lock)) {
+	if (mutex_trylock(&mh_ar_lock)) {
 				mh_apply_one(pid, p, i);
 				mutex_unlock(&mh_ar_lock);
 			}
@@ -1046,7 +1049,7 @@ int mh_auto_load(const void __user *ubuf, u32 len)
 	char pkg[64];
 	char *blob;
 	u32 nrules, rbytes, total, crc_expect, crc_got;
-	int rc = 0, pkgi, i;
+	int pkgi, i;
 
 	if (!ubuf || len < HDR_SIZE || len > 1024 * 1024)
 		return -EINVAL;
