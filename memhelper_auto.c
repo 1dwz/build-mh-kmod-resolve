@@ -439,6 +439,49 @@ static struct mh_ar_gc *mh_gc_get(int pid, u32 kind, const u32 *pw, u32 pn)
 	}
 }
 
+/* 记下「这个指令模式在这个 boot 里的地址」，供下一次 App 冷启直接用 */
+static void mh_hint_put(const u32 *pw, u32 pn, u64 addr)
+{
+	int i, slot = -1;
+
+	for (i = 0; i < MH_AR_MAX_HINT; i++) {
+		if (mh_ar_hint[i].used && mh_ar_hint[i].pn == pn &&
+		    !memcmp(mh_ar_hint[i].pw, pw, pn * 4)) {
+			mh_ar_hint[i].addr = addr;
+			return;
+		}
+		if (!mh_ar_hint[i].used && slot < 0)
+			slot = i;
+	}
+	if (slot < 0)
+		slot = 0;               /* 满了就覆盖第 0 条 */
+	mh_ar_hint[slot].used = 1;
+	mh_ar_hint[slot].pn = pn;
+	mh_ar_hint[slot].addr = addr;
+	memcpy(mh_ar_hint[slot].pw, pw, pn * 4);
+}
+
+/* 提示地址必须**现场回读校验**：不看就用的风险是往一个已经变义的地址写 entry */
+static u64 mh_hint_get(int pid, const u32 *pw, u32 pn)
+{
+	u8 back[16];
+	int i;
+
+	for (i = 0; i < MH_AR_MAX_HINT; i++) {
+		if (!mh_ar_hint[i].used || mh_ar_hint[i].pn != pn)
+			continue;
+		if (memcmp(mh_ar_hint[i].pw, pw, pn * 4))
+			continue;
+		if (mh_xmm(pid, (unsigned long)mh_ar_hint[i].addr, back, (int)(pn * 4), 0) !=
+		    (int)(pn * 4))
+			continue;
+		if (memcmp(back, pw, pn * 4))
+			continue;               /* 该地址在这个进程里不是这段代码 → 弃用 */
+		return mh_ar_hint[i].addr;
+	}
+	return 0;
+}
+
 /* 跨 tick 续扫。返回 1 = 找到，0 = 还需要下一拍，2 = 扫完了（或到认命上限）没有 */
 static int mh_gadget_step(struct mh_ar_gc *gc)
 {
@@ -598,6 +641,18 @@ static int mh_target_for(int pid, const u32 *pw, u32 pn, u64 *out)
 	if (gc->state == 1) {
 		*out = gc->addr;
 		return 0;
+	}
+	/* N4：上一轮的扫描结果先试（同 boot 的 boot oat 地址对所有 app 进程相同），
+	 * 回读校验通过就不用再扫 6 MB。 */
+	{
+		u64 hint = mh_hint_get(pid, pw, pn);
+
+		if (hint) {
+			gc->addr = hint;
+			gc->state = 1;
+			*out = hint;
+			return 0;
+		}
 	}
 	if (gc->state == 0) {
 		rc = mh_gadget_step(gc);
