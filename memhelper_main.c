@@ -36,6 +36,7 @@
 #include <linux/kobject.h>
 #include <linux/mm.h>		/* access_process_vm / FOLL_FORCE / get_user_pages_remote */
 #include <asm/cacheflush.h>	/* flush_icache_range 的 inline（但设备上它引用的符号不存在） */
+#include <linux/page_ref.h>	/* page_ref_dec_and_test（inline，无符号依赖） */
 #include <linux/smp.h>		/* kick_all_cpus_sync */
 #include <linux/processor.h>	/* cpu_relax */
 
@@ -1235,7 +1236,20 @@ static int mh_flush_icache(int pid, unsigned long addr, unsigned int len)
 	__flush_icache_range(kva, kva + len);
 	/* 再让其它 CPU 走一次 context synchronization 事件（导出符号，别用头文件里的 inline） */
 	kick_all_cpus_sync();
-	__put_page(pg);
+
+	/*
+	 * 释放 GUP 拿到的那个引用。**必须自己先减引用再 __put_page**：
+	 * `__put_page()` 不测试引用计数，它假定调用者刚刚把计数减到 0，内部直接
+	 * __page_cache_release + free_unref_page。
+	 * 2026-12-12 实测教训：直接调 `__put_page(pg)` 把**还被目标映着的页**释放了，
+	 * 174 ms 后在无关 task 上 `kernel BUG at lib/list_debug.c:55`
+	 * （`__list_del_entry_valid`，LRU 链表损坏）→ 整机重启。
+	 * 这里用 `page_ref_dec_and_test()`（纯 inline）+ 条件 `__put_page`，等价于 put_page()。
+	 * 不用 put_page() 本体：它是 static inline，内含 devmap/compound 分支，容易带出新的
+	 * 未导出符号。
+	 */
+	if (page_ref_dec_and_test(pg))
+		__put_page(pg);
 	mh_icache_hits++;
 	ret = 0;
 out:
