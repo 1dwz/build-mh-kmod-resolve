@@ -1,14 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * memhelper_resolve.h —— 内核侧「按名字定位并施加」（ioctl 25/26/27）
+ * memhelper_resolve.h —— 内核侧「按名字定位」（ioctl 25/26/27）
  *
  * 来历：src/artwalk/artwalk.c 是用户态已经真机验证过的 ART walker（读 /proc/<pid>/mem）。
  * 本头文件 + memhelper_resolve.c 把**同一套逻辑**搬进内核，只把「读目标内存」换成
  * mh_xmm()（access_process_vm），把「读 /proc/<pid>/maps」换成遍历 mm->mmap。
- * 偏移量一个字没改，出处见 memhelper_resolve.c 顶部注释块。
  *
  * 三层纪律（AGENTS.md D22/D29）不受影响：内核仍然不读盘、不解 JSON、不开端口。
- * 名字（类名/方法名/签名）是**调用方经 ioctl 传进来的 C 字符串**，不是文件也不是 JSON。
+ * 名字（类名/方法名/字段名/签名）是**调用方经 ioctl 传进来的 C 字符串**。
  */
 #ifndef MEMHELPER_RESOLVE_H
 #define MEMHELPER_RESOLVE_H
@@ -24,9 +23,38 @@
 #define MH_APPLY_F_STUB    1u	/* value 是立即数，内核在目标 r-xp 段尾 slack 里生成 mov w0,#imm; ret */
 #define MH_APPLY_F_GADGET  2u	/* value 是目标进程内现成的 entry 地址（调用方自备 gadget） */
 
+/* ---------------------------------------------------------------- ioctl 25 的 modes
+ *
+ * 25 现在同时承担「方法解析」与「字段解析」（N6）。它们共用 struct mh_name_req/rep，
+ * 靠 flags 区分，**不扩 struct**：mhctl 里有这个结构的逐字段副本，加字段会让
+ * copy_to_user 写穿它的栈变量。
+ *
+ * flags 位定义（低 8 位是 mode，高位留给多路复用）：
+ *   bit0 (0x01)  FIELD：这是字段解析（meth 传字段名）
+ *   bit1 (0x02)  STATIC：字段限定在 sfields_（不给就 sfields_ → ifields_ 依次找，命中谁报谁）
+ *   bit2 (0x04)  INST  ：字段限定在 ifields_
+ *   bit7 (0x80)  MUX  ：把这次 ioctl 25 转给 memhelper_hooks.c（见下）
+ *                       —— 子操作号放在 bit8..15
+ */
+#define MH_NM_F_FIELD     0x01u
+#define MH_NM_F_STATIC    0x02u
+#define MH_NM_F_INST      0x04u
+#define MH_NM_F_MUX       0x80u
+#define MH_NM_F_MUX_SHIFT 8
+
+/* 字段解析命中时 rep 各字段的语义（复用，不改布局）：
+ *   klass   = Class*
+ *   am      = ArtField*（sfields_/ifields_ 里那一条的地址）
+ *   entry   = 字段值地址 = klass + offset   ← A1 直写就是写这里
+ *   orig    = access_flags_（type_flags：kAccPublic/Final/Volatile/Static… 的原始位图）
+ *   methods = offset（u32）
+ *   zone    = 10 = 静态字段（sfields_），11 = 实例字段（ifields_）
+ *   sig_matched = 1 表示名字精确命中
+ */
+
 /*
  * 独立错误码：ioctl 直接返回这些负值（不落进 errno 区间，mhctl 用裸 syscall，
- * 按绝对值映射名字）。要求「找不到要有独立错误码」—— 定性靠值，不靠字符串。
+ * 按绝对值映射名字）。
  */
 #define MH_E_NO_TASK        (-4001)
 #define MH_E_NO_LIBART      (-4002)
@@ -42,6 +70,9 @@
 #define MH_E_SHORT_READ     (-4012)	/* 关键字段读不满（目标正在崩 / 地址失效） */
 #define MH_E_NO_SIG         (-4013)	/* 同名方法存在但没有签名匹配的那一个 */
 #define MH_E_VMA_TRUNC      (-4014)	/* vma 表被截断（目标映射数超过内核侧表长） */
+/* N6 新增：字段 */
+#define MH_E_NO_FIELD       (-4015)	/* 类里没有这个字段（sfields_/ifields_ 都翻遍） */
+#define MH_E_NO_FIELDS      (-4016)	/* 类已找到但 ifields_/sfields_ 为 NULL（未 link） */
 
 /* 类名缓冲：descriptor 或 dotted 都收，最长 127 字节 */
 #define MH_NM_CLS_MAX   128
@@ -52,28 +83,44 @@ struct mh_name_req {
 	__u32 pid;
 	__u32 flags;
 	__u64 cls;	/* user ptr: 类名 C 字符串（Lcom/x/Y; 或 com.x.Y） */
-	__u64 meth;	/* user ptr: 方法名 C 字符串 */
-	__u64 sig;	/* user ptr: 签名（"()I"），可为 0 表示只按名匹配 */
+	__u64 meth;	/* user ptr: 方法名 / 字段名 C 字符串 */
+	__u64 sig;	/* user ptr: 签名（"()I"），可为 0 */
 	__u64 value;	/* APPLY: 立即数（stub）或 entry 地址（gadget）；RESTORE: 可选显式原值 */
 	__u64 out;	/* user ptr: struct mh_name_rep */
 };
 
 struct mh_name_rep {
-	__u64 klass;	/* Class* */
-	__u64 am;	/* ArtMethod* */
-	__u64 entry;	/* 读到的 entry（APPLY 时为写前原值，RESTORE 时为写前现值） */
-	__u64 orig;	/* 存档的原 entry（APPLY） */
+	__u64 klass;
+	__u64 am;
+	__u64 entry;
+	__u64 orig;
 	__u64 stub;	/* 内核生成的 stub 地址，0 = 没用 */
-	__s32 err;	/* 0 = ok，否则 MH_E_* */
-	__u32 methods;	/* 该类 methods_ 的条数 */
-	__u32 scanned_mb;	/* heap 扫描量（MiB） */
-	__u32 zone;	/* 0 = class_roots，1 = heap 扫描 */
-	__u32 sig_matched;	/* 1 = 签名命中；0 = 只按名命中 */
-	__u32 loose;	/* 1 = 类名用的是「后缀 + 包名前缀」宽松匹配 */
-	__u32 vmas;	/* 遍历到的 vma 条数 */
+	__s32 err;
+	__u32 methods;
+	__u32 scanned_mb;
+	__u32 zone;
+	__u32 sig_matched;
+	__u32 loose;
+	__u32 vmas;
 };
 
-/* 由 memhelper_main.c 提供（跨 mm 读写与 icache 刷新的唯一入口） */
+/* ---- 给 memhelper_hooks.c 复用的映射探测（实现都在 resolve.c，避免重复遍历 mm） ---- */
+struct mh_map {
+	__u64 start;
+	__u64 end;
+	__u32 prot;	/* 1=r 2=w 4=x */
+	__u32 shared;
+	char name[48];	/* 文件名尾段（够区分 .so） */
+};
+
+/* 主可执行（按目标 mm->exe_file 指针相等，精确）的映射；返回条数或负错误码 */
+int mh_maps_of_exe(int pid, struct mh_map *out, int cap);
+/* 按文件名子串收集映射（模块名匹配）；返回条数或负错误码 */
+int mh_maps_by_name(int pid, const char *needle, struct mh_map *out, int cap);
+/* 全部可执行映射（gadget 扫描用）；返回条数或负错误码 */
+int mh_maps_exec(int pid, struct mh_map *out, int cap);
+
+/* 由 memhelper_main.c 提供 */
 int mh_xmm(int pid, unsigned long addr, void *buf, int len, int write);
 int mh_flush_icache(int pid, unsigned long addr, unsigned int len);
 

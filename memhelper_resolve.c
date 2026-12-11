@@ -69,6 +69,8 @@
 #define MH_CL_DEX_CACHE		0x10
 #define MH_CL_NAME		0x1C
 #define MH_CL_METHODS		0x30
+#define MH_CL_SFIELDS		0x38	/* LengthPrefixedArray<ArtField>，静态字段描述符 */
+#define MH_CL_IFIELDS		0x28	/* 同上，实例字段 */
 #define MH_CL_ACCESS_FLAGS	0x40
 #define MH_CL_SIZE		0x48
 #define MH_CL_DEX_TYPE_IDX	0x54
@@ -135,10 +137,15 @@ static struct mh_anchor g;
 /* ---- 已施加补丁的存档（RESTORE 用） ---- */
 #define MH_MAX_ARCHIVE 8
 
+#define MH_FKIND_ENTRY	0	/* am = ArtMethod，存 8 字节 entry */
+#define MH_FKIND_FIELD	1	/* am = 字段值地址，存 4 字节 */
+
 struct mh_arch {
 	int pid;
 	u64 am;
 	u64 orig;
+	u32 kind;
+	u32 old32;
 	u8 used;
 };
 
@@ -473,6 +480,7 @@ struct mh_dexhdr {
 	u32 string_ids_size, string_ids_off;
 	u32 type_ids_size, type_ids_off;
 	u32 proto_ids_size, proto_ids_off;
+	u32 field_ids_size, field_ids_off;	/* N6：字段名解析用（dex header 0x50/0x54） */
 	u32 method_ids_size, method_ids_off;
 };
 
@@ -508,6 +516,8 @@ static int mh_dex_hdr(int pid, u64 base, struct mh_dexhdr *h)
 	h->type_ids_off = mh_dxw[0x44 / 4];
 	h->proto_ids_size = mh_dxw[0x48 / 4];
 	h->proto_ids_off = mh_dxw[0x4c / 4];
+	h->field_ids_size = mh_dxw[0x50 / 4];
+	h->field_ids_off = mh_dxw[0x54 / 4];
 	h->method_ids_size = mh_dxw[0x58 / 4];
 	h->method_ids_off = mh_dxw[0x5c / 4];
 	return h->method_ids_size > 0 && h->method_ids_off != 0;
@@ -947,6 +957,7 @@ static int mh_apply_entry(int pid, u64 am, u64 value, u32 flags,
 			mh_archives[slot].pid = pid;
 			mh_archives[slot].am = am;
 			mh_archives[slot].orig = orig;
+			mh_archives[slot].kind = MH_FKIND_ENTRY;
 		}
 	}
 
@@ -963,7 +974,7 @@ static int mh_restore_entry(int pid, u64 am, u64 explicit_orig,
 
 	for (i = 0; i < MH_MAX_ARCHIVE; i++) {
 		if (mh_archives[i].used && mh_archives[i].pid == pid &&
-		    mh_archives[i].am == am) {
+		    mh_archives[i].am == am && mh_archives[i].kind == MH_FKIND_ENTRY) {
 			orig = mh_archives[i].orig;
 			mh_archives[i].used = 0;
 			break;
@@ -985,8 +996,8 @@ static int mh_restore_entry(int pid, u64 am, u64 explicit_orig,
 }
 
 /* ========================= 顶层：resolve ========================= */
-static int mh_resolve_locked(int pid, const char *cls, const char *meth,
-			     const char *sig, struct mh_name_rep *rep)
+/* 把类名规范成 dotted 并找到 Class*（class_roots 优先，否则扫 heap）。成功时 *out 有效 */
+static int mh_locate_class(int pid, const char *cls, struct mh_name_rep *rep, u64 *out)
 {
 	char want[MH_NM_CLS_MAX + 8];
 	struct mh_find_res fr;
@@ -995,7 +1006,7 @@ static int mh_resolve_locked(int pid, const char *cls, const char *meth,
 
 	mh_scpy(want, cls, (int)sizeof(want));
 	mh_desc_to_dot(want);
-	if (!want[0] || !meth[0])
+	if (!want[0])
 		return MH_E_BAD_NAME;
 
 	rc = mh_scan_vmas(pid);
@@ -1027,9 +1038,182 @@ static int mh_resolve_locked(int pid, const char *cls, const char *meth,
 		return mh_vma_trunc ? MH_E_VMA_TRUNC : MH_E_NO_CLASS;
 
 	rep->klass = c;
+	*out = c;
+	return 0;
+}
 
-	rc = mh_find_method(pid, c, meth, sig, rep);
-	return rc;
+static int mh_resolve_locked(int pid, const char *cls, const char *meth,
+			     const char *sig, struct mh_name_rep *rep)
+{
+	u64 c;
+	int rc;
+
+	if (!meth[0])
+		return MH_E_BAD_NAME;
+	rc = mh_locate_class(pid, cls, rep, &c);
+	if (rc)
+		return rc;
+	return mh_find_method(pid, c, meth, sig, rep);
+}
+
+/*
+ * N6：按字段名定位（不给 offset）。
+ * ArtField 布局是本轮真机取证的（lab/artfix.c）：
+ *   LengthPrefixedArray<ArtField>: size_ u32 @+0，元素 @+4，步长 0x10
+ *   ArtField: +0x00 declaring_class_(4)  +0x04 access_flags_(4)
+ *             +0x08 field_idx_(4)        +0x0c offset_(4)
+ *   名字 = dex field_ids[field_idx_].name_idx → string_ids
+ *   字段值地址 = Class + offset_（实测 Membership.au=576/av=580/aw=584/ax=588）
+ */
+#define MH_AF_HDR	4		/* LengthPrefixedArray 头（alignof(ArtField)=4） */
+#define MH_AF_STRIDE	0x10
+#define MH_AF_FLAGS	0x04
+#define MH_AF_IDX	0x08
+#define MH_AF_OFFSET	0x0c
+#define MH_AF_MAX	4096		/* 单类字段数上限 */
+
+static int mh_field_scan(int pid, u64 cls, u64 arr, const char *want,
+			 u64 dexbase, const struct mh_dexhdr *h, int zone,
+			 struct mh_name_rep *rep)
+{
+	u32 n, i;
+
+	if (!arr)
+		return MH_E_NO_FIELDS;
+	n = mh_r32(pid, arr);
+	if (n == 0 || n > MH_AF_MAX)
+		return MH_E_NO_FIELDS;
+
+	for (i = 0; i < n; i++) {
+		u64 e = arr + MH_AF_HDR + (u64)i * MH_AF_STRIDE;
+		u32 idx = mh_r32(pid, e + MH_AF_IDX);
+		u32 off = mh_r32(pid, e + MH_AF_OFFSET);
+		char nm[MH_NM_METH_MAX + 32];
+		u32 name_idx;
+
+		if (idx >= h->field_ids_size)
+			continue;
+		memset(nm, 0, sizeof(nm));
+		name_idx = mh_r32(pid, dexbase + h->field_ids_off + idx * 8 + 4);
+		if (!mh_dex_string(pid, dexbase, h, name_idx, nm, (int)sizeof(nm)))
+			continue;
+		if (!mh_same(nm, want))
+			continue;
+
+		rep->am = e;					/* ArtField* */
+		rep->orig = (u64)mh_r32(pid, e + MH_AF_FLAGS);	/* type_flags */
+		rep->methods = off;				/* offset */
+		rep->entry = cls + (u64)off;			/* 字段值地址 */
+		rep->zone = (u32)zone;				/* 10=static 11=inst */
+		rep->sig_matched = 1;
+		return 0;
+	}
+	return MH_E_NO_FIELD;
+}
+
+static int mh_resolve_field_locked(int pid, const char *cls, const char *fname,
+				   u32 flags, struct mh_name_rep *rep)
+{
+	u64 c, dexbase;
+	struct mh_dexhdr h;
+	int rc, want_static, want_inst, r1, r2;
+
+	if (!fname[0])
+		return MH_E_BAD_NAME;
+	rc = mh_locate_class(pid, cls, rep, &c);
+	if (rc)
+		return rc;
+
+	dexbase = mh_dex_base_of_class(pid, c);
+	if (!dexbase || !mh_dex_hdr(pid, dexbase, &h))
+		return MH_E_NO_DEX;
+
+	want_static = (flags & MH_NM_F_STATIC) != 0;
+	want_inst = (flags & MH_NM_F_INST) != 0;
+
+	r1 = r2 = MH_E_NO_FIELD;
+	if (!want_inst) {
+		r1 = mh_field_scan(pid, c, mh_r64(pid, c + MH_CL_SFIELDS), fname,
+				   dexbase, &h, 10, rep);
+		if (!r1)
+			return 0;
+	}
+	if (!want_static) {
+		r2 = mh_field_scan(pid, c, mh_r64(pid, c + MH_CL_IFIELDS), fname,
+				   dexbase, &h, 11, rep);
+		if (!r2)
+			return 0;
+	}
+	if (r1 == MH_E_NO_DEX || r2 == MH_E_NO_DEX)
+		return MH_E_NO_DEX;
+	return MH_E_NO_FIELD;
+}
+
+
+/* N6 的写半边：A1 字段直写（4 字节）。restore=0 写 val 并存档，restore=1 写回存档
+ * （没存档时允许调用方用 val 给显式原值）。不做 icache 刷新：字段是数据，不是代码。 */
+static int mh_field_write(int pid, u64 addr, u32 val, int restore,
+			  struct mh_name_rep *rep)
+{
+	u32 old = 0, nv;
+	int i, slot = -1;
+
+	if (!addr)
+		return MH_E_BAD_NAME;
+
+	for (i = 0; i < MH_MAX_ARCHIVE; i++) {
+		if (mh_archives[i].used && mh_archives[i].pid == pid &&
+		    mh_archives[i].am == addr && mh_archives[i].kind == MH_FKIND_FIELD) {
+			slot = i;
+			break;
+		}
+	}
+
+	if (restore) {
+		if (slot >= 0) {
+			nv = mh_archives[slot].old32;
+			mh_archives[slot].used = 0;
+		} else if (val) {
+			nv = val;
+		} else {
+			return MH_E_NO_ARCHIVE;
+		}
+		if (mh_rd(pid, addr, &old, 4) != 4)
+			return MH_E_SHORT_READ;
+		rep->entry = addr;
+		rep->orig = (u64)nv;
+		if (mh_wr(pid, addr, &nv, 4) != 4)
+			return MH_E_SHORT_READ;
+		pr_info("%s: FIELD restore pid=%d addr=%llx %x -> %x\n", TAG, pid, addr,
+			old, nv);
+		return 0;
+	}
+
+	if (mh_rd(pid, addr, &old, 4) != 4)
+		return MH_E_SHORT_READ;
+	rep->entry = addr;
+	rep->orig = (u64)old;
+	if (mh_wr(pid, addr, &val, 4) != 4)
+		return MH_E_SHORT_READ;
+
+	if (slot < 0) {
+		for (i = 0; i < MH_MAX_ARCHIVE; i++) {
+			if (!mh_archives[i].used) {
+				slot = i;
+				break;
+			}
+		}
+	}
+	if (slot >= 0) {
+		mh_archives[slot].used = 1;
+		mh_archives[slot].pid = pid;
+		mh_archives[slot].am = addr;
+		mh_archives[slot].orig = (u64)old;
+		mh_archives[slot].kind = MH_FKIND_FIELD;
+		mh_archives[slot].old32 = old;
+	}
+	pr_info("%s: FIELD write pid=%d addr=%llx %x -> %x\n", TAG, pid, addr, old, val);
+	return 0;
 }
 
 /* ========================= ioctl 分发 ========================= */
@@ -1080,6 +1264,17 @@ int mh_resolve_cmd(unsigned int nr, unsigned long arg)
 		return -EINVAL;
 	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 		return -EFAULT;
+
+	/*
+	 * 多路复用：main.c 目前只把 25..27 转给这里，32..35（VHOOK/VRESTORE/GOTHOOK/
+	 * GOTRESTORE）还没接。为了让新原语现在就能上机验收，25 兼一个转发口：
+	 *   flags = MH_NM_F_MUX | (子操作号 << 8) | 子操作自己的低 8 位选项
+	 * arg 原样转发（hooks 有自己的结构）。等 main.c 加上 32..35 的 range check 后，
+	 * 两条入口走的是同一个 mh_hooks_cmd()，行为完全一致。
+	 */
+	if (req.flags & MH_NM_F_MUX)
+		return mh_hooks_cmd((req.flags >> MH_NM_F_MUX_SHIFT) & 0xff, arg);
+
 	if (!req.pid || !req.cls || !req.meth)
 		return -EINVAL;
 
@@ -1102,14 +1297,21 @@ int mh_resolve_cmd(unsigned int nr, unsigned long arg)
 	mutex_lock(&mh_res_lock);
 	memset(&rep, 0, sizeof(rep));
 
-	rc = mh_resolve_locked((int)req.pid, cls, meth, sig, &rep);
+	if (req.flags & MH_NM_F_FIELD)
+		rc = mh_resolve_field_locked((int)req.pid, cls, meth, req.flags, &rep);
+	else
+		rc = mh_resolve_locked((int)req.pid, cls, meth, sig, &rep);
 
-	if (!rc) {
-		if (nr == MH_IOCTL_APPLY_BY_NAME)
+	if (!rc && nr != MH_IOCTL_RESOLVE) {
+		if (req.flags & MH_NM_F_FIELD) {
+			rc = mh_field_write((int)req.pid, rep.entry, (u32)req.value,
+					    nr == MH_IOCTL_RESTORE_BY_NAME, &rep);
+		} else if (nr == MH_IOCTL_APPLY_BY_NAME) {
 			rc = mh_apply_entry((int)req.pid, rep.am, req.value,
 					    req.flags, &rep);
-		else if (nr == MH_IOCTL_RESTORE_BY_NAME)
+		} else if (nr == MH_IOCTL_RESTORE_BY_NAME) {
 			rc = mh_restore_entry((int)req.pid, rep.am, req.value, &rep);
+		}
 	}
 
 	mh_fill_out_copy(req.out, &rep, rc);
