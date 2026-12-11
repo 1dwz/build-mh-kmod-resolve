@@ -14,6 +14,12 @@
  *   o <0|1>     装 / 卸 /proc/modules 行过滤（本体 + .cfi_jt 各一条）
  *   p           读 /proc/modules 过滤命中数（hidden|entered<<16|jt<<23）
  *   l           读已登记隐藏页组数（low8=cnt high8=dropped）
+ *   c <pid> <addr_hex> <len> <hexbytes>
+ *               登记补丁并立即写入（ioctl 21）
+ *   v           写回全部原字节（ioctl 22）
+ *   w           读补丁表状态（ioctl 23，cnt<<24|applied<<16|hits）
+ *   a <path>    touch 一个文件（给 lab 靶标发“跑一次”信号）
+ *   e <sec>     批处理里的秒级等待
  *   z           一键恢复全部痕迹开关（卸载前必须先走这条）
  *   q           退出（模块留在内核里）
  */
@@ -29,6 +35,8 @@ typedef unsigned long u64;
 #define SYS_getpid     172
 #define SYS_nanosleep  101
 #define AT_FDCWD       (-100)
+#define O_WRONLY       1
+#define O_CREAT        0100	/* arm64：八进制 0100 = 0x40 */
 
 static long sc4(long n, long a, long b, long c, long d)
 {
@@ -260,6 +268,24 @@ int cmain(long *sp)
 		if (cmd[0] == 'h') {
 			rc = sys_ioctl(mfd, 0x4609UL, 0);   /* HIDESTAT */
 			puts_("[memd] hidestat="); puthex((u64)rc); puts_("\n");
+			continue;
+		}
+		if (cmd[0] == 'e') {
+			/* e <sec> ：批处理里的秒级等待（与目标轮询周期对齐） */
+			long s = atoi_(&cmd[1]);
+
+			if (s <= 0) s = 1;
+			while (s-- > 0) sys_sleep(950000000L);
+			continue;
+		}
+		if (cmd[0] == 'a') {
+			/* a <path> ：touch 一个文件（给 lab 靶标做“跑一次”信号） */
+			const char *p = skipws_(&cmd[1]);
+			long fd = sys_openat(AT_FDCWD, p, O_WRONLY | O_CREAT);
+
+			puts_("[memd] touch "); puts_(p);
+			if (fd >= 0) { sc4(SYS_close, fd, 0, 0, 0); puts_(" rc=0\n"); }
+			else { puts_(" rc="); putdec(fd); puts_("\n"); }
 			continue;
 		}
 		if (cmd[0] == 'g') {
