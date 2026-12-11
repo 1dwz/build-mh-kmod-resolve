@@ -21,12 +21,14 @@
 
 #ifdef __KERNEL__
 #include <linux/types.h>
+typedef u8  mh_u8;
 typedef u32 mh_u32;
 typedef u64 mh_u64;
 typedef s64 mh_i64;
 typedef unsigned int mh_uint;
 #else
 #include <stdint.h>
+typedef uint8_t  mh_u8;
 typedef uint32_t mh_u32;
 typedef uint64_t mh_u64;
 typedef int64_t  mh_i64;
