@@ -909,6 +909,7 @@ static void mh_ar_sweep(void)
 			mh_ar_slot[i].state = 0;
 		}
 	}
+	mutex_unlock(&mh_ar_lock);
 }
 
 static void mh_ar_scan(void)
@@ -942,13 +943,10 @@ static void mh_ar_scan(void)
 			if (!pid)
 				continue;
 			mh_ar_stat.scanned++;
-
-	if (mutex_trylock(&mh_ar_lock)) {
-				mh_apply_one(pid, p, i);
-				mutex_unlock(&mh_ar_lock);
-			}
+			mh_apply_one(pid, p, i);
 		}
 	}
+	mutex_unlock(&mh_ar_lock);
 }
 
 /*
